@@ -7,7 +7,7 @@ import (
 	"runtime"
 )
 
-// DefaultRoot returns the immutable module cache location for the current OS.
+// DefaultRoot returns the immutable repository cache location for the current OS.
 func DefaultRoot() (string, error) {
 	if root := os.Getenv("SKILLMODCACHE"); root != "" {
 		return filepath.Join(filepath.Clean(root), "mod"), nil

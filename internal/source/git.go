@@ -13,10 +13,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,13 +27,14 @@ const (
 	defaultGitArchiveLimit int64 = 128 << 20
 	defaultGitExtractLimit int64 = 100 << 20
 	defaultGitFileLimit          = 10_000
+	remoteHEADRef                = "refs/skillmod/origin-head"
 )
 
-var revisionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/+~-]{0,255}$`)
+var fullCommitPattern = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+var pseudoRevisionPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 var scpSourcePattern = regexp.MustCompile(`^(?:([A-Za-z0-9._-]+)@)?([A-Za-z0-9._-]+):[^:].+$`)
 
 type GitOptions struct {
-	Subdir           string
 	CacheDir         string
 	Git              string
 	Offline          bool
@@ -49,7 +48,6 @@ type GitOptions struct {
 // they do for normal Git commands.
 type Git struct {
 	url              string
-	subdir           string
 	cacheDir         string
 	git              string
 	offline          bool
@@ -69,12 +67,6 @@ func NewGit(repositoryURL string, options GitOptions) (*Git, error) {
 	allowHTTP, err := validateGitSource(repositoryURL)
 	if err != nil {
 		return nil, err
-	}
-	subdir := strings.Trim(strings.ReplaceAll(options.Subdir, "\\", "/"), "/")
-	if subdir != "" {
-		if _, err := cleanArchiveName(subdir); err != nil {
-			return nil, fmt.Errorf("invalid Git source subdirectory: %w", err)
-		}
 	}
 	cacheDir := options.CacheDir
 	if cacheDir == "" {
@@ -106,7 +98,7 @@ func NewGit(repositoryURL string, options GitOptions) (*Git, error) {
 		maxFiles = defaultGitFileLimit
 	}
 	return &Git{
-		url: repositoryURL, subdir: subdir, cacheDir: cacheDir, git: gitBinary, offline: options.Offline,
+		url: repositoryURL, cacheDir: cacheDir, git: gitBinary, offline: options.Offline,
 		maxArchiveBytes: maxArchiveBytes, maxExtractedSize: maxExtractedSize, maxFiles: maxFiles, allowHTTP: allowHTTP,
 	}, nil
 }
@@ -187,19 +179,33 @@ func validateGitSource(repositoryURL string) (allowHTTP bool, err error) {
 	}
 }
 
-func (g *Git) List(ctx context.Context, modulePath string) ([]Version, error) {
+func (g *Git) List(ctx context.Context, identity string) ([]Version, error) {
 	repository, err := g.ensureRepository(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tags, err := g.tags(ctx, repository, modulePath, "")
+	return g.listVersions(ctx, repository)
+}
+
+func (g *Git) listVersions(ctx context.Context, repository string) ([]Version, error) {
+	tags, err := g.semanticTags(ctx, repository)
 	if err != nil {
 		return nil, err
 	}
 	versions := make([]Version, 0, len(tags))
 	for version, tag := range tags {
-		revision, err := g.resolveRevision(ctx, repository, "refs/tags/"+tag)
+		revision, err := g.resolveTag(ctx, repository, tag)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				// Git permits tags to point at blobs or trees. Such a tag cannot
+				// identify an installable repository revision, so it is not a
+				// version even when its name is canonical semantic version syntax.
+				continue
+			}
 			return nil, err
 		}
 		when, err := g.revisionTime(ctx, repository, revision)
@@ -212,21 +218,21 @@ func (g *Git) List(ctx context.Context, modulePath string) ([]Version, error) {
 	return versions, nil
 }
 
-func (g *Git) Resolve(ctx context.Context, modulePath, query string) (Version, error) {
+func (g *Git) Resolve(ctx context.Context, identity, query string) (Version, error) {
 	query = normalizeQuery(query)
-	if query == "" {
-		query = "latest"
-	}
-	if err := rejectUnboundedPatchQuery(modulePath, query); err != nil {
-		return Version{}, err
-	}
 	repository, err := g.ensureRepository(ctx)
 	if err != nil {
 		return Version{}, err
 	}
+	return g.resolve(ctx, repository, identity, query)
+}
 
-	if query == "latest" || query == "upgrade" {
-		versions, err := g.List(ctx, modulePath)
+func (g *Git) resolve(ctx context.Context, repository, identity, query string) (Version, error) {
+	if query == "" {
+		query = "latest"
+	}
+	if query == "latest" {
+		versions, err := g.listVersions(ctx, repository)
 		if err != nil {
 			return Version{}, err
 		}
@@ -238,80 +244,95 @@ func (g *Git) Resolve(ctx context.Context, modulePath, query string) (Version, e
 			}
 			return versions[0], nil
 		}
-		query = "HEAD"
+		revision, err := g.resolveDefaultRevision(ctx, repository)
+		if err != nil {
+			return Version{}, &NotFoundError{Module: identity, Version: query, Source: g.redactedURL()}
+		}
+		return g.versionForRevision(ctx, repository, revision)
 	}
 
-	if semver.IsValid(query) {
-		if semver.Canonical(query) != query {
-			return Version{}, fmt.Errorf("Git version query %q is not canonical; use %q", query, semver.Canonical(query))
+	if module.IsPseudoVersion(query) {
+		return g.resolvePseudoVersion(ctx, repository, identity, query)
+	}
+
+	if semver.IsValid(query) && semver.Canonical(query) == query {
+		revision, err := g.resolveTag(ctx, repository, query)
+		if err != nil {
+			return Version{}, &NotFoundError{Module: identity, Version: query, Source: g.redactedURL()}
 		}
-		if err := checkVersionMajor(modulePath, query); err != nil {
-			return Version{}, err
-		}
-		if module.IsPseudoVersion(query) {
-			revision, revErr := module.PseudoVersionRev(query)
-			if revErr != nil {
-				return Version{}, fmt.Errorf("parse pseudo-version %q: %w", query, revErr)
-			}
-			full, revErr := g.resolveRevision(ctx, repository, revision)
-			if revErr != nil {
-				return Version{}, &NotFoundError{Module: modulePath, Version: query, Source: g.redactedURL()}
-			}
-			when, revErr := g.revisionTime(ctx, repository, full)
-			if revErr != nil {
-				return Version{}, revErr
-			}
-			base, revErr := g.highestAncestorTag(ctx, repository, modulePath, full)
-			if revErr != nil {
-				return Version{}, revErr
-			}
-			expected := module.PseudoVersion(pathMajor(modulePath), base, when.UTC(), shortRevision(full))
-			if query != expected {
-				return Version{}, fmt.Errorf("pseudo-version %s is not canonical for Git revision %s; want %s", query, shortRevision(full), expected)
-			}
-			return Version{Version: query, Revision: full, Time: when}, nil
-		}
-		tags, err := g.tags(ctx, repository, modulePath, "")
+		when, err := g.revisionTime(ctx, repository, revision)
 		if err != nil {
 			return Version{}, err
 		}
-		if tag, ok := tags[query]; ok {
-			revision, err := g.resolveRevision(ctx, repository, "refs/tags/"+tag)
-			if err != nil {
-				return Version{}, err
-			}
-			when, err := g.revisionTime(ctx, repository, revision)
-			return Version{Version: query, Revision: revision, Time: when}, err
-		}
-		return Version{}, &NotFoundError{Module: modulePath, Version: query, Source: g.redactedURL()}
+		return Version{Version: query, Revision: revision, Time: when}, nil
 	}
 
-	if !revisionPattern.MatchString(query) || strings.HasPrefix(query, "-") {
-		return Version{}, fmt.Errorf("invalid Git revision query %q", query)
+	if fullCommitPattern.MatchString(query) {
+		revision, err := g.resolveFullCommit(ctx, repository, query)
+		if err != nil {
+			return Version{}, &NotFoundError{Module: identity, Version: query, Source: g.redactedURL()}
+		}
+		return g.versionForRevision(ctx, repository, revision)
 	}
-	revision, err := g.resolveRevision(ctx, repository, query)
+
+	validTag, err := g.validTagName(ctx, query)
 	if err != nil {
-		return Version{}, &NotFoundError{Module: modulePath, Version: query, Source: g.redactedURL()}
+		return Version{}, err
 	}
+	if validTag {
+		if revision, tagErr := g.resolveTag(ctx, repository, query); tagErr == nil {
+			return g.versionForRevision(ctx, repository, revision)
+		}
+	}
+
+	return Version{}, fmt.Errorf("Git version query %q is not an exact tag or full commit object ID; branches and abbreviated commit IDs are unsupported", query)
+}
+
+func (g *Git) resolvePseudoVersion(ctx context.Context, repository, identity, version string) (Version, error) {
+	if !semver.IsValid(version) || semver.Canonical(version) != version {
+		return Version{}, fmt.Errorf("invalid pseudo-version %q", version)
+	}
+	revision, err := module.PseudoVersionRev(version)
+	if err != nil {
+		return Version{}, fmt.Errorf("parse pseudo-version %q: %w", version, err)
+	}
+	full, err := g.resolvePseudoRevision(ctx, repository, revision)
+	if err != nil {
+		return Version{}, &NotFoundError{Module: identity, Version: version, Source: g.redactedURL()}
+	}
+	when, err := g.revisionTime(ctx, repository, full)
+	if err != nil {
+		return Version{}, err
+	}
+	wantTime, err := module.PseudoVersionTime(version)
+	if err != nil {
+		return Version{}, fmt.Errorf("parse pseudo-version timestamp %q: %w", version, err)
+	}
+	if !when.Equal(wantTime) {
+		return Version{}, fmt.Errorf("pseudo-version %s has timestamp %s, but Git revision %s has timestamp %s", version, wantTime.Format(time.RFC3339), shortRevision(full), when.Format(time.RFC3339))
+	}
+	canonical := module.PseudoVersion("v0", "", when.UTC(), shortRevision(full))
+	if version != canonical {
+		return Version{}, fmt.Errorf("pseudo-version %s is not canonical for Git revision %s; want %s", version, shortRevision(full), canonical)
+	}
+	return Version{Version: version, Revision: full, Time: when}, nil
+}
+
+func (g *Git) versionForRevision(ctx context.Context, repository, revision string) (Version, error) {
 	when, err := g.revisionTime(ctx, repository, revision)
 	if err != nil {
 		return Version{}, err
 	}
-	base, err := g.highestAncestorTag(ctx, repository, modulePath, revision)
-	if err != nil {
-		return Version{}, err
-	}
-	major := pathMajor(modulePath)
-	version := module.PseudoVersion(major, base, when.UTC(), shortRevision(revision))
+	version := module.PseudoVersion("v0", "", when.UTC(), shortRevision(revision))
 	return Version{Version: version, Revision: revision, Time: when}, nil
 }
 
-func (g *Git) Fetch(ctx context.Context, modulePath, version string) (Artifact, error) {
-	resolved, err := g.Resolve(ctx, modulePath, version)
+func (g *Git) Fetch(ctx context.Context, identity, version string) (Artifact, error) {
+	repository, err := g.ensureRepository(ctx)
 	if err != nil {
 		return Artifact{}, err
 	}
-	repository, err := g.ensureRepository(ctx)
+	resolved, err := g.resolve(ctx, repository, identity, normalizeQuery(version))
 	if err != nil {
 		return Artifact{}, err
 	}
@@ -319,26 +340,15 @@ func (g *Git) Fetch(ctx context.Context, modulePath, version string) (Artifact, 
 	if err != nil {
 		return Artifact{}, err
 	}
-	var modFile []byte
-	for _, file := range files {
-		if file.Name == "skill.mod" {
-			modFile = append([]byte(nil), file.Data...)
-			break
-		}
-	}
-	if modFile == nil {
-		return Artifact{}, fmt.Errorf("%s@%s: Git tree has no skill.mod at module root", modulePath, resolved.Version)
-	}
-	archive, err := BuildZip(modulePath, resolved.Version, files)
+	archive, err := BuildZip(identity, resolved.Version, files)
 	if err != nil {
-		return Artifact{}, fmt.Errorf("archive Git module: %w", err)
+		return Artifact{}, fmt.Errorf("archive Git repository snapshot: %w", err)
 	}
 	return Artifact{
-		ModulePath: modulePath,
+		ModulePath: identity,
 		Version:    resolved.Version,
 		Revision:   resolved.Revision,
 		Time:       resolved.Time,
-		Mod:        modFile,
 		Zip:        archive,
 		Origin:     g.redactedURL(),
 	}, nil
@@ -355,7 +365,12 @@ func (g *Git) ensureRepository(ctx context.Context) (string, error) {
 		if g.offline {
 			return repository, nil
 		}
-		_, err = g.run(ctx, "-C", repository, "fetch", "--quiet", "--prune", "--tags", "--force", "origin", "+refs/heads/*:refs/heads/*")
+		_, err = g.run(
+			ctx, "-C", repository, "fetch", "--quiet", "--prune", "--force", "origin",
+			"+refs/heads/*:refs/heads/*",
+			"+refs/tags/*:refs/tags/*",
+			"+HEAD:"+remoteHEADRef,
+		)
 		if err != nil {
 			return "", fmt.Errorf("refresh Git source %s: %w", g.redactedURL(), err)
 		}
@@ -380,6 +395,12 @@ func (g *Git) ensureRepository(ctx context.Context) (string, error) {
 	if _, err := g.run(ctx, "clone", "--mirror", "--quiet", "--", g.url, temporary); err != nil {
 		return "", fmt.Errorf("clone Git source %s: %w", g.redactedURL(), err)
 	}
+	// A mirror clone records the remote's initial HEAD as its own HEAD, but later
+	// fetches do not update that symbolic ref when the default branch changes.
+	// Keep a private direct ref which refreshes from remote HEAD on every fetch.
+	if _, err := g.run(ctx, "-C", temporary, "update-ref", remoteHEADRef, "HEAD"); err != nil {
+		return "", fmt.Errorf("record Git source HEAD for %s: %w", g.redactedURL(), err)
+	}
 	if err := os.Rename(temporary, repository); err != nil {
 		if info, statErr := os.Stat(repository); statErr == nil && info.IsDir() {
 			return repository, nil
@@ -389,50 +410,99 @@ func (g *Git) ensureRepository(ctx context.Context) (string, error) {
 	return repository, nil
 }
 
-func (g *Git) tags(ctx context.Context, repository, modulePath, mergedRevision string) (map[string]string, error) {
+func (g *Git) semanticTags(ctx context.Context, repository string) (map[string]string, error) {
 	args := []string{"-C", repository, "tag", "--list"}
-	if mergedRevision != "" {
-		args = append(args, "--merged", mergedRevision)
-	}
 	output, err := g.run(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list Git tags: %w", err)
 	}
-	prefix := ""
-	if g.subdir != "" {
-		prefix = g.subdir + "/"
-	}
 	versions := make(map[string]string)
 	for _, raw := range strings.Fields(string(output)) {
-		if !strings.HasPrefix(raw, prefix) {
+		if !semver.IsValid(raw) || semver.Canonical(raw) != raw || module.IsPseudoVersion(raw) {
 			continue
 		}
-		version := strings.TrimPrefix(raw, prefix)
-		if !semver.IsValid(version) || semver.Canonical(version) != version || module.IsPseudoVersion(version) || checkVersionMajor(modulePath, version) != nil {
-			continue
-		}
-		if old, exists := versions[version]; exists && old != raw {
-			continue
-		}
-		versions[version] = raw
+		versions[raw] = raw
 	}
 	return versions, nil
 }
 
-func (g *Git) highestAncestorTag(ctx context.Context, repository, modulePath, revision string) (string, error) {
-	tags, err := g.tags(ctx, repository, modulePath, revision)
+func (g *Git) validTagName(ctx context.Context, tag string) (bool, error) {
+	if tag == "" || len(tag) > 1024 || strings.ContainsAny(tag, "\x00\r\n") {
+		return false, nil
+	}
+	_, err := g.run(ctx, "check-ref-format", "refs/tags/"+tag)
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return false, nil
+	}
+	return false, fmt.Errorf("validate Git tag name %q: %w", tag, err)
+}
+
+func (g *Git) resolveTag(ctx context.Context, repository, tag string) (string, error) {
+	return g.resolveRevision(ctx, repository, "refs/tags/"+tag)
+}
+
+func (g *Git) resolveFullCommit(ctx context.Context, repository, objectID string) (string, error) {
+	output, err := g.run(ctx, "-C", repository, "cat-file", "-t", objectID)
+	if err != nil || strings.TrimSpace(string(output)) != "commit" {
+		return "", errors.New("Git object is not a commit")
+	}
+	revision, err := g.resolveRevision(ctx, repository, objectID)
 	if err != nil {
 		return "", err
 	}
-	versions := make([]string, 0, len(tags))
-	for version := range tags {
-		versions = append(versions, version)
+	if !strings.EqualFold(revision, objectID) {
+		return "", errors.New("Git did not resolve the full commit object ID exactly")
 	}
-	sort.Slice(versions, func(i, j int) bool { return semver.Compare(versions[i], versions[j]) > 0 })
-	if len(versions) == 0 {
-		return "", nil
+	return revision, nil
+}
+
+func (g *Git) resolvePseudoRevision(ctx context.Context, repository, prefix string) (string, error) {
+	if !pseudoRevisionPattern.MatchString(prefix) {
+		return "", errors.New("invalid pseudo-version revision")
 	}
-	return versions[0], nil
+	output, err := g.run(ctx, "-C", repository, "rev-parse", "--disambiguate="+prefix)
+	if err != nil {
+		return "", err
+	}
+	candidates := strings.Fields(string(output))
+	return selectDisambiguatedCommit(prefix, candidates, func(objectID string) (string, error) {
+		output, err := g.run(ctx, "-C", repository, "cat-file", "-t", objectID)
+		return strings.TrimSpace(string(output)), err
+	})
+}
+
+func selectDisambiguatedCommit(prefix string, candidates []string, objectType func(string) (string, error)) (string, error) {
+	var commit string
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		candidate = strings.ToLower(strings.TrimSpace(candidate))
+		if !fullCommitPattern.MatchString(candidate) || shortRevision(candidate) != prefix {
+			continue
+		}
+		if _, exists := seen[candidate]; exists {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		kind, err := objectType(candidate)
+		if err != nil {
+			return "", err
+		}
+		if kind != "commit" {
+			continue
+		}
+		if commit != "" {
+			return "", errors.New("pseudo-version revision is ambiguous")
+		}
+		commit = candidate
+	}
+	if commit == "" {
+		return "", errors.New("pseudo-version revision does not identify a commit")
+	}
+	return commit, nil
 }
 
 func (g *Git) resolveRevision(ctx context.Context, repository, revision string) (string, error) {
@@ -441,6 +511,17 @@ func (g *Git) resolveRevision(ctx context.Context, repository, revision string) 
 		return "", err
 	}
 	return strings.TrimSpace(string(output)), nil
+}
+
+func (g *Git) resolveDefaultRevision(ctx context.Context, repository string) (string, error) {
+	revision, err := g.resolveRevision(ctx, repository, remoteHEADRef)
+	if err == nil {
+		return revision, nil
+	}
+	// Mirrors created by older Skillmod versions do not have the private ref.
+	// Offline mode cannot refresh them, so retain their captured clone-time HEAD
+	// as a compatibility fallback.
+	return g.resolveRevision(ctx, repository, "HEAD")
 }
 
 func (g *Git) revisionTime(ctx context.Context, repository, revision string) (time.Time, error) {
@@ -457,9 +538,6 @@ func (g *Git) revisionTime(ctx context.Context, repository, revision string) (ti
 
 func (g *Git) archiveFiles(ctx context.Context, repository, revision string) ([]File, error) {
 	args := []string{"-C", repository, "archive", "--format=tar", revision}
-	if g.subdir != "" {
-		args = append(args, g.subdir)
-	}
 	command := g.command(ctx, args...)
 	stdout, err := command.StdoutPipe()
 	if err != nil {
@@ -514,20 +592,12 @@ func (g *Git) archiveFiles(ctx context.Context, repository, revision string) ([]
 		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
 			return nil, fmt.Errorf("Git archive contains unsupported non-regular path %q", header.Name)
 		}
-		name := strings.TrimSuffix(header.Name, "/")
-		if g.subdir != "" {
-			prefix := g.subdir + "/"
-			if !strings.HasPrefix(name, prefix) {
-				continue
-			}
-			name = strings.TrimPrefix(name, prefix)
-		}
-		name, err = cleanArchiveName(path.Clean(name))
+		name, err := cleanArchiveName(header.Name)
 		if err != nil {
 			return nil, err
 		}
 		if header.Size < 0 || header.Size > g.maxExtractedSize-extracted {
-			return abort(fmt.Errorf("Git module exceeds %d-byte extraction limit", g.maxExtractedSize))
+			return abort(fmt.Errorf("Git repository snapshot exceeds %d-byte extraction limit", g.maxExtractedSize))
 		}
 		data, err := io.ReadAll(io.LimitReader(reader, header.Size+1))
 		if err != nil {
@@ -593,6 +663,17 @@ func (buffer *limitedBuffer) Write(data []byte) (int, error) {
 
 func (buffer *limitedBuffer) String() string { return string(buffer.data) }
 
+type gitCommandExitError struct {
+	cause   *exec.ExitError
+	message string
+}
+
+func (err *gitCommandExitError) Error() string {
+	return fmt.Sprintf("git exited with status %d: %s", err.cause.ExitCode(), err.message)
+}
+
+func (err *gitCommandExitError) Unwrap() error { return err.cause }
+
 func (g *Git) run(ctx context.Context, args ...string) ([]byte, error) {
 	command := g.command(ctx, args...)
 	output, err := command.Output()
@@ -604,7 +685,7 @@ func (g *Git) run(ctx context.Context, args ...string) ([]byte, error) {
 		message := strings.TrimSpace(string(exit.Stderr))
 		message = strings.ReplaceAll(message, g.url, g.redactedURL())
 		if message != "" {
-			return nil, fmt.Errorf("git exited with status %d: %s", exit.ExitCode(), message)
+			return nil, &gitCommandExitError{cause: exit, message: message}
 		}
 	}
 	return nil, err
@@ -622,13 +703,13 @@ func (g *Git) command(ctx context.Context, args ...string) *exec.Cmd {
 	environment := os.Environ()
 	for index := 0; index < len(environment); {
 		key, _, _ := strings.Cut(environment[index], "=")
-		if strings.EqualFold(key, "GIT_ALLOW_PROTOCOL") {
+		if strings.EqualFold(key, "GIT_ALLOW_PROTOCOL") || strings.EqualFold(key, "GIT_NO_REPLACE_OBJECTS") {
 			environment = append(environment[:index], environment[index+1:]...)
 			continue
 		}
 		index++
 	}
-	command.Env = append(environment, "GIT_ALLOW_PROTOCOL="+protocols)
+	command.Env = append(environment, "GIT_ALLOW_PROTOCOL="+protocols, "GIT_NO_REPLACE_OBJECTS=1")
 	return command
 }
 
@@ -639,22 +720,6 @@ func (g *Git) redactedURL() string {
 	}
 	parsed.User = url.User(parsed.User.Username())
 	return parsed.String()
-}
-
-func checkVersionMajor(modulePath, version string) error {
-	_, pathMajor, ok := module.SplitPathVersion(modulePath)
-	if !ok {
-		return fmt.Errorf("invalid module path %q", modulePath)
-	}
-	return module.CheckPathMajor(version, pathMajor)
-}
-
-func pathMajor(modulePath string) string {
-	_, pathVersion, ok := module.SplitPathVersion(modulePath)
-	if ok && strings.HasPrefix(pathVersion, "/v") {
-		return strings.TrimPrefix(pathVersion, "/")
-	}
-	return "v0"
 }
 
 func shortRevision(revision string) string {

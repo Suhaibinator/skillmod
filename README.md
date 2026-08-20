@@ -1,16 +1,14 @@
 # skillmod
 
-`skillmod` is Go-module-style dependency management for Agent Skills. A
-repository declares versioned skill modules in `skill.mod`; `skillmod` resolves
-their transitive requirements with minimal version selection, authenticates
-them with `skill.sum`, stores each immutable version once in the user's cache,
-and projects only the selected skills into the repository with symlinks (or
-Windows directory junctions).
+`skillmod` installs Agent Skills from immutable Git repository snapshots. The
+repository that contains a skill does not need to know about Skillmod: the
+consumer declares each Git source, version, source directory, and local alias
+in `skill.mod`.
 
-A server is optional. Git tags, commits, SSH, and existing Git credentials are
-enough for the normal workflow. The `skillmodd` server is available when a
-skill has no Git home, or when a team wants a private registry and Go-shaped
-module proxy.
+The workflow is intentionally Go-module-shaped. `skill.mod` is committed
+policy, `skill.sum` authenticates downloaded trees, immutable snapshots are
+stored once in a user cache, and `sync` projects selected skills into the
+standard agent directories with symlinks (or Windows directory junctions).
 
 ## Build
 
@@ -18,100 +16,84 @@ Go 1.26 or newer is required.
 
 ```sh
 go build -o bin/skillmod ./cmd/skillmod
-go build -o bin/skillmodd ./cmd/skillmodd
+go test ./...
 ```
 
-## Direct Git quick start
+## Quick start
 
-An author can put several skills in one Git repository:
+An upstream repository can use any layout and does not need a `skill.mod`:
 
 ```text
-# skill.mod in https://github.com/acme/quality-skills
-module github.com/acme/quality-skills
-skillmod 1
-source git "https://github.com/acme/quality-skills.git"
-
-skill review "./skills/review"
-skill repair "./skills/repair"
-
-require github.com/acme/git-skills v1.4.0 from git "https://github.com/acme/git-skills.git"
-depends review github.com/acme/git-skills/operations
+https://github.com/acme/quality-tools
+└── agent-content
+    ├── review/SKILL.md
+    └── repair/SKILL.md
 ```
 
-Each exported directory must contain a `SKILL.md` whose frontmatter `name`
-matches the export. Publish a release by tagging the repository, for example
-`v1.0.0`. A module in a Git subdirectory uses tags such as
-`path/to/module/v1.0.0`.
-
-In a consuming repository:
+Initialize a consumer and add one tagged snapshot:
 
 ```sh
 skillmod init github.com/acme/product
-skillmod get github.com/acme/quality-skills/review@v1.0.0 \
-  --git https://github.com/acme/quality-skills.git
+skillmod get github.com/acme/quality-tools@v1.4.0 \
+  --git https://github.com/acme/quality-tools.git \
+  --map code-review=agent-content/review \
+  --map repair=agent-content/repair
 skillmod sync --agent codex
 ```
 
-This writes a minimum requirement and a `use` directive to `skill.mod`, records
-content hashes in `skill.sum`, downloads the module into the user cache, and
-creates a link similar to:
+The resulting `skill.mod` is:
 
 ```text
-repo/.agents/skills/review
-  -> <user-cache>/skillmod/mod/github.com/acme/quality-skills/@v/v1.0.0/files/skills/review
+module github.com/acme/product
+skillmod 1
+
+repo github.com/acme/quality-tools v1.4.0 from git "https://github.com/acme/quality-tools.git"
+
+map github.com/acme/quality-tools "agent-content/review" as code-review
+map github.com/acme/quality-tools "agent-content/repair" as repair
 ```
 
-Use `skillmod env` to print the actual cache, configuration, and state paths on
-the current operating system. `SKILLMODCACHE`, `SKILLMODCONFIG`, and
-`SKILLMODSTATE` override them.
-
-Private Git repositories work through the user's normal Git credential helper,
-SSH agent, and SSH configuration. Remote HTTP is rejected; use HTTPS or SSH
-(plain HTTP is allowed only for loopback development sources). Filesystem Git
-locators must be absolute so their source binding is stable in the global
-cache; use `replace ... => local ...` for relative development checkouts.
-
-## Version and dependency semantics
-
-`skill.mod` is policy, while `skill.sum` records observed immutable content.
-Requirements are minimum versions, as in Go modules:
-
-```text
-require github.com/acme/quality-skills v1.2.0 from git "https://github.com/acme/quality-skills.git"
-use github.com/acme/quality-skills/review
-pin github.com/acme/quality-skills v1.4.1
-exclude github.com/acme/quality-skills v1.4.0
-replace github.com/acme/quality-skills => local "../quality-skills"
-```
-
-The resolver:
-
-- selects one version per module path using minimal version selection;
-- uses `/v2`, `/v3`, and so on for incompatible majors;
-- supports canonical semantic versions, Git revisions, and canonical Go-style
-  pseudo-versions;
-- recursively activates `depends` edges but exposes only skills reachable from
-  a `use` directive;
-- rejects module-source conflicts, dependency cycles, disabled transitive
-  skills, and duplicate effective skill names;
-- applies root `pin`, `exclude`, and `replace` policy without allowing a
-  dependency to impose it on consumers.
-
-Before an upgrade, `skillmod diff` can show bounded, terminal-safe changes to
-the immutable files. A typical update is:
+Mappings can also be edited independently:
 
 ```sh
-skillmod update github.com/acme/quality-skills --dry-run
-skillmod diff github.com/acme/quality-skills@v1.2.0 \
-  github.com/acme/quality-skills@v1.4.1 \
-  --git https://github.com/acme/quality-skills.git
-skillmod update github.com/acme/quality-skills
-skillmod sync
+skillmod map github.com/acme/quality-tools agent-content/review as code-review
+skillmod map --remove code-review
 ```
 
-## Repository, user, and local scopes
+The alias controls the projection path. It may differ from the `name` field in
+the upstream `SKILL.md`; Skillmod never rewrites upstream content. Two selected
+skills may not expose the same `SKILL.md` name, because agent hosts identify
+skills by that metadata.
 
-The effective configuration is layered deterministically:
+## Git versions
+
+New repositories require an explicit stable Git URL. HTTPS, SSH, SCP-style SSH,
+`file://`, and absolute filesystem repositories are supported; private sources
+use the user's normal Git credential helper, SSH agent, and SSH configuration.
+An update in the same layer, or an overlay of a known lower-layer repository,
+reuses its declared source when `--git` is omitted. `<repo>@none` removes that
+layer's declaration and mappings.
+
+`get` accepts:
+
+- a canonical semantic-version tag such as `v1.4.0`;
+- any other exact tag, normalized to a Go-style pseudo-version;
+- a full 40- or 64-character commit object ID, normalized to a pseudo-version;
+- `latest`, which selects the highest stable semantic tag, then the highest
+  prerelease, and finally snapshots `HEAD` when no semantic tag exists.
+
+Branches and abbreviated commits are rejected. `skill.mod` always records a
+resolved semantic or pseudo-version, never a floating ref. `update` advances
+semantic pins within their current major; a commit or non-semantic-tag pin can
+advance to the repository's highest stable semantic tag.
+
+Logical repository identities use portable slash-separated paths, but they are
+not Go module import paths: names such as `github.com/acme/tools/v1` are valid,
+and Git tag majors never require changing the identity.
+
+## Configuration layers
+
+Effective configuration is layered deterministically:
 
 ```text
 user defaults (<config>/skill.mod)
@@ -119,182 +101,75 @@ user defaults (<config>/skill.mod)
         + repository-local overrides (skill.local.mod, highest priority)
 ```
 
-The corresponding checksum files are isolated: committed dependencies write
-only `skill.sum`, user additions write the user `skill.sum`, and local additions
-write `skill.local.sum`. A personal checksum can never authenticate the
-committed graph.
+Repositories are overridden by logical path, mappings by alias, and local
+replacements by repository path. `disable <alias>` suppresses a lower-layer
+mapping. The corresponding checksum files stay isolated as `skill.sum`, the
+user `skill.sum`, and `skill.local.sum`. A repository is authenticated only by
+the checksum file belonging to the layer that declared its effective version;
+a personal checksum never authenticates committed policy.
 
-Examples:
+For local development:
 
 ```sh
-# Personal default available across repositories
-skillmod get github.com/alice/debug-skills/kubernetes@v1.3.0 \
-  --git https://github.com/alice/debug-skills.git --user
-
-# Repository-local opt-out; skill.local.mod is gitignored
-skillmod disable github.com/acme/quality-skills/repair
-
-# Work on a dependency without changing team policy
-skillmod replace github.com/acme/quality-skills \
-  '=>' local ../quality-skills --local
+skillmod replace github.com/acme/quality-tools \
+  '=>' local ../quality-tools --local
 ```
+
+Mapping directories are interpreted relative to the replacement checkout.
+Local replacements are not checksummed.
 
 ## Commands
 
 ```text
 skillmod init [module-path]
-skillmod get <module>/<skill>@<version> [--git URL|--registry URL] [--local|--user]
-skillmod sync [--repo-only] [--frozen] [--offline] [--agent NAME]
+skillmod get <repo>@<tag|commit|latest|none> [--git URL] [--map alias=path] [--local|--user]
+skillmod map <repo> <path> as <alias> [--local|--user]
+skillmod map --remove <alias> [--local|--user]
+skillmod sync [--repo-only] [--frozen] [--offline] [--agent NAME] [--json]
 skillmod download [--repo-only] [--frozen] [--offline]
-skillmod update [module-or-skill ...] [--dry-run]
-skillmod pin|unpin <module>@<version> [--local|--user]
-skillmod exclude <module>@<version> [--remove] [--local|--user]
-skillmod replace <module> [=>] local <dir> [--local|--user]
-skillmod disable <module>/<skill> [--enable] [--local|--user]
-skillmod list [--modules] [--json] [--repo-only] [--offline]
-skillmod diff <module>@<from> <module>@<to> [--git URL|--registry URL]
-skillmod graph
-skillmod why <module-or-skill>
+skillmod update [repo ...] [--dry-run]
+skillmod replace <repo> => local <dir> [--local|--user]
+skillmod replace --remove <repo> [--local|--user]
+skillmod list [--repos] [--json] [--repo-only] [--offline]
+skillmod diff <repo>@<to> | <repo>@<from> <repo>@<to> [--git URL] [--offline] [--content=false]
 skillmod verify [--agent NAME]
 skillmod tidy
 skillmod cache gc [--delete]
-skillmod publish <version> --registry URL [--namespace NAME] [--private]
-skillmod search <query> --registry URL
-skillmod auth login <registry> --token-stdin
-skillmod auth logout <registry>
 skillmod env [--json]
 ```
 
-`sync --frozen` refuses missing sums, `--offline` uses only the local module and
-VCS caches, and `--repo-only` ignores personal overlays. `verify` checks every
-applicable checksum, cached tree, manifest, ownership record, and projected
-link. `cache gc` is a dry run unless `--delete` is explicit and fails closed if
-global reachability cannot be established.
+`--frozen` refuses missing checksum entries. `--offline` uses only the
+repository snapshot and VCS caches. `--repo-only` does not read user or local
+configuration. Declared repositories may be downloaded and listed before they
+are mapped; `tidy` removes declarations unused by committed or effective maps.
 
-Codex, Cursor, Gemini CLI, and GitHub Copilot use `.agents/skills`; Claude Code
-uses `.claude/skills`. With no `--agent`, installed executables and repository
-configuration directories are detected, falling back to Codex. The linker
-records ownership outside the repository, refuses unmanaged collisions, and
-updates `.git/info/exclude` instead of committing generated links.
-
-## Optional registry and proxy
-
-Run a loopback development registry with a strong bootstrap token:
-
-```sh
-export SKILLMODD_BOOTSTRAP_TOKEN='replace-with-a-long-random-secret'
-skillmodd serve \
-  --db ./skillmod.db \
-  --addr 127.0.0.1:8787 \
-  --public-url http://127.0.0.1:8787
-```
-
-Internet-facing deployments must put `skillmodd` behind HTTPS and set
-`--public-url` to the exact external base URL. The canonical URL determines
-registry-native module names: `https://skills.example.com` with namespace
-`acme` owns `skills.example.com/acme/...`; a public URL with `/modules` owns
-`skills.example.com/modules/acme/...`. When a base path is configured, the
-reverse proxy must preserve that path when forwarding requests to `skillmodd`.
-
-Bootstrap the namespace and create a scoped publisher token:
-
-```sh
-curl -fsS -X POST https://skills.example.com/api/v1/namespaces \
-  -H "Authorization: Bearer $SKILLMODD_BOOTSTRAP_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"acme"}'
-
-curl -fsS -X POST https://skills.example.com/api/v1/tokens \
-  -H "Authorization: Bearer $SKILLMODD_BOOTSTRAP_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"namespace":"acme","role":"publisher"}'
-
-# Copy the one-time `secret` field from that response.
-export PUBLISHER_TOKEN='...'
-printf '%s\n' "$PUBLISHER_TOKEN" |
-  skillmod auth login https://skills.example.com --token-stdin
-```
-
-For content with no Git repository, declare the registry as its source and
-upload it directly:
-
-```text
-module skills.example.com/acme/quality
-skillmod 1
-source registry "https://skills.example.com"
-
-skill review "./skills/review"
-```
-
-```sh
-skillmod publish v1.0.0 --registry https://skills.example.com --namespace acme
-```
-
-Publishing includes `skill.mod` and only declared export directories. For a
-skill exported from the module root (`skill name .`), the safe publish surface
-is `SKILL.md` plus `scripts/`, `references/`, and `assets/`; repository control
-files, local overlays, environment files, and unrelated working-tree files are
-never uploaded.
-
-A registry can also ingest a registry-native module backed by a public HTTPS
-Git repository. In that case `publish` creates the Git module and queues a
-bounded, SSRF-resistant server-side fetch of the requested tag or
-pseudo-version. Git ingestion currently requires `skill.mod` at the repository
-root; direct Git clients support subdirectory modules without this limitation.
-
-The read side implements Go-proxy-shaped `@v/list`, `@latest`, `.info`, `.mod`,
-and `.zip` endpoints. Set a comma-separated `SKILLPROXY`, for example
-`SKILLPROXY=https://skills.example.com,direct`, to try a proxy before the
-manifest's Git source. `SKILLPROXY=off` disables source access.
-
-For CI, an environment token is sent only when its intended origin is explicit:
-
-```sh
-export SKILLMOD_REGISTRY=https://skills.example.com
-export SKILLMOD_TOKEN="$PUBLISHER_TOKEN"
-```
-
-The server stores metadata and content-addressed immutable artifact blobs in
-SQLite, supports public/private ACLs, scoped and revocable tokens, OIDC
-authorization-code login with PKCE, asynchronous Git ingestion, migrations,
-and online backups:
-
-```sh
-skillmodd migrate --db ./skillmod.db
-skillmodd backup --db ./skillmod.db --out ./skillmod-backup.db
-```
+Codex, Cursor, Gemini CLI, and GitHub Copilot project into `.agents/skills`;
+Claude Code projects into `.claude/skills`. With no `--agent`, Skillmod detects
+installed executables and repository configuration, falling back to Codex.
 
 ## Integrity and safety
 
-- Archives have one canonical module/version root and may contain only bounded
-  regular files with portable, non-colliding paths.
-- `skill.mod` must match the archive, and exported `SKILL.md` frontmatter is
-  validated before installation or registry publication.
-- Cache entries are source-bound, content-addressed by normalized `h1` hashes,
-  installed atomically, made read-only, and never changed in place.
-- Projection operations are repository-root-relative and reject symlinked or
-  reparse-point parents, preventing a repository from redirecting link changes
-  elsewhere on the filesystem.
-- Registry bearer tokens are origin-scoped, registries require HTTPS outside
-  loopback development, and server-side Git ingestion pins a public DNS result
-  while disabling redirects, credentials, and unsafe Git transports.
+- Git trees are archived with bounded file-count and size limits, hashed, and
+  installed atomically into read-only cache directories.
+- Existing sums are checked before mapped content is accepted. A moved tag or
+  changed source cannot silently replace an authenticated snapshot.
+- Source URLs are bound to cache entries, so one logical repository identity
+  cannot silently switch origins.
+- Mapping paths must remain inside the repository and contain a valid
+  `SKILL.md`. Git symlinks are rejected from portable snapshots.
+- Link reconciliation records ownership outside the repository, refuses
+  unmanaged collisions, and removes only links created by Skillmod.
 
-See [docs/design.md](docs/design.md) for the version-1 format and protocol
-contract.
+Use `skillmod env` to see the active paths. `SKILLMODCACHE`,
+`SKILLMODCONFIG`, and `SKILLMODSTATE` override their platform defaults.
 
 ## Development
 
 ```sh
 go test ./...
-go test -v ./integration
 go test -race ./...
 go vet ./...
-go build ./cmd/skillmod ./cmd/skillmodd
 ```
 
-The `integration` package builds both binaries and exercises a serverless
-direct-Git install through frozen/offline reuse, SQLite migration and backup,
-and the real `skillmodd` HTTP lifecycle on platforms that support process
-interrupts.
-
-Licensed under MIT.
+The end-to-end tests create real Git repositories without upstream manifests,
+resolve tags, populate the immutable cache, project links, and verify offline.

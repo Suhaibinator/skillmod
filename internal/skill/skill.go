@@ -90,6 +90,24 @@ func Parse(data []byte) (Metadata, error) {
 // ValidateExport checks that a declared export matches the skill metadata and
 // that the directory does not contain unsafe symlinks.
 func ValidateExport(moduleRoot, relativeDir, declaredName string) (Metadata, error) {
+	meta, err := validateDirectory(moduleRoot, relativeDir, declaredName)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if meta.Name != declaredName {
+		return Metadata{}, fmt.Errorf("export name %q does not match SKILL.md name %q", declaredName, meta.Name)
+	}
+	return meta, nil
+}
+
+// ValidateMapping checks a consumer-owned mapping. The projection alias is a
+// directory name chosen by the consumer and intentionally need not match the
+// upstream SKILL.md name.
+func ValidateMapping(repositoryRoot, relativeDir, alias string) (Metadata, error) {
+	return validateDirectory(repositoryRoot, relativeDir, alias)
+}
+
+func validateDirectory(moduleRoot, relativeDir, declaredName string) (Metadata, error) {
 	if relativeDir == "" || filepath.IsAbs(relativeDir) {
 		return Metadata{}, fmt.Errorf("skill %s has invalid relative path %q", declaredName, relativeDir)
 	}
@@ -128,9 +146,6 @@ func ValidateExport(moduleRoot, relativeDir, declaredName string) (Metadata, err
 	meta, err := Load(dir)
 	if err != nil {
 		return Metadata{}, err
-	}
-	if meta.Name != declaredName {
-		return Metadata{}, fmt.Errorf("export name %q does not match SKILL.md name %q", declaredName, meta.Name)
 	}
 	return meta, nil
 }

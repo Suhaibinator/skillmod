@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
@@ -91,7 +90,6 @@ func parse(path string, data []byte, overlay bool) (*File, error) {
 			for _, tok := range tokens {
 				if tok.text == "(" || tok.text == ")" {
 					diagnostics.Add(tok.pos, "unexpected %s inside %s block", tok.text, block.text)
-					continue
 				}
 			}
 			directive := token{text: block.text, pos: tokens[0].pos}
@@ -136,7 +134,7 @@ func parse(path string, data []byte, overlay bool) (*File, error) {
 
 func repeatableDirective(name string) bool {
 	switch name {
-	case "skill", "require", "depends", "use", "pin", "exclude", "replace", "disable":
+	case "repo", "map", "replace", "disable":
 		return true
 	default:
 		return false
@@ -175,177 +173,78 @@ func parseDirective(f *File, tokens []token, diagnostics *Diagnostics) {
 			return
 		}
 		f.Skillmod, f.SkillmodPos = args[0].text, name.pos
-	case "source":
-		if f.Source != nil {
-			diagnostics.Add(name.pos, "duplicate source directive (first declared at %s)", f.SourcePos)
-			return
-		}
-		source, next, ok := parseSource(args, 0, false, diagnostics, name.pos)
-		if ok {
-			if next != len(args) {
-				diagnostics.Add(args[next].pos, "unexpected argument %q after source", args[next].text)
-				return
-			}
-			f.Source, f.SourcePos = source, name.pos
-		}
-	case "skill":
-		if !want(2) {
-			return
-		}
-		f.Skills = append(f.Skills, Skill{Name: args[0].text, Dir: args[1].text, Pos: name.pos})
-	case "require":
-		if len(args) < 2 {
-			diagnostics.Add(name.pos, "require expects a module path and version")
-			return
-		}
-		req := Require{Path: args[0].text, Version: args[1].text, Pos: name.pos}
-		if len(args) > 2 {
-			source, next, ok := parseSource(args, 2, true, diagnostics, name.pos)
-			if !ok {
-				return
-			}
-			if next != len(args) {
-				diagnostics.Add(args[next].pos, "unexpected require argument %q", args[next].text)
-				return
-			}
-			req.Source = source
-		}
-		f.Requires = append(f.Requires, req)
-	case "depends":
-		if !want(2) {
-			return
-		}
-		f.Depends = append(f.Depends, Depend{Skill: args[0].text, Target: args[1].text, Pos: name.pos})
-	case "use":
-		if !want(1) {
-			return
-		}
-		f.Uses = append(f.Uses, Use{Target: args[0].text, Pos: name.pos})
-	case "pin":
-		if !want(2) {
-			return
-		}
-		f.Pins = append(f.Pins, Pin{Path: args[0].text, Version: args[1].text, Pos: name.pos})
-	case "exclude":
-		if !want(2) {
-			return
-		}
-		f.Excludes = append(f.Excludes, Exclude{Path: args[0].text, Version: args[1].text, Pos: name.pos})
+	case "repo":
+		parseRepo(f, name, args, diagnostics)
+	case "map":
+		parseMap(f, name, args, diagnostics)
+	case "replace":
+		parseReplace(f, name, args, diagnostics)
 	case "disable":
 		if !want(1) {
 			return
 		}
-		f.Disables = append(f.Disables, Disable{Target: args[0].text, Pos: name.pos})
-	case "replace":
-		parseReplace(f, name, args, diagnostics)
+		f.Disables = append(f.Disables, Disable{Alias: args[0].text, Pos: name.pos})
 	default:
 		diagnostics.Add(name.pos, "unknown directive %q", name.text)
 	}
 }
 
+func parseRepo(f *File, directive token, args []token, diagnostics *Diagnostics) {
+	if len(args) != 5 {
+		diagnostics.Add(directive.pos, "repo expects <path> <version> from git <URL>; got %d arguments", len(args))
+		return
+	}
+	if args[2].text != "from" {
+		diagnostics.Add(args[2].pos, "repo source must start with from; got %q", args[2].text)
+		return
+	}
+	if args[3].text != "git" {
+		diagnostics.Add(args[3].pos, "unsupported source kind %q (want git)", args[3].text)
+		return
+	}
+	f.Repos = append(f.Repos, Repo{
+		Path:    args[0].text,
+		Version: args[1].text,
+		Source:  &Source{URL: args[4].text},
+		Pos:     directive.pos,
+	})
+}
+
+func parseMap(f *File, directive token, args []token, diagnostics *Diagnostics) {
+	if len(args) != 4 {
+		diagnostics.Add(directive.pos, "map expects <repo> <directory> as <alias>; got %d arguments", len(args))
+		return
+	}
+	if args[2].text != "as" {
+		diagnostics.Add(args[2].pos, "map alias must start with as; got %q", args[2].text)
+		return
+	}
+	f.Maps = append(f.Maps, Map{
+		Repo:  args[0].text,
+		Dir:   args[1].text,
+		Alias: args[3].text,
+		Pos:   directive.pos,
+	})
+}
+
 func parseReplace(f *File, directive token, args []token, diagnostics *Diagnostics) {
-	arrow := -1
-	for i := range args {
-		if args[i].text == "=>" {
-			if arrow >= 0 {
-				diagnostics.Add(args[i].pos, "replace contains more than one =>")
-				return
-			}
-			arrow = i
-		}
-	}
-	if arrow < 0 {
-		diagnostics.Add(directive.pos, "replace is missing =>")
+	if len(args) != 4 {
+		diagnostics.Add(directive.pos, "replace expects <repo> => local <directory>; got %d arguments", len(args))
 		return
 	}
-	if arrow < 1 || arrow > 2 {
-		diagnostics.Add(directive.pos, "replace left side must be a module path and optional version")
+	if args[1].text != "=>" {
+		diagnostics.Add(args[1].pos, "replace is missing =>")
 		return
 	}
-	if arrow == len(args)-1 {
-		diagnostics.Add(args[arrow].pos, "replace is missing a target after =>")
+	if args[2].text != "local" {
+		diagnostics.Add(args[2].pos, "replacement target must be local; got %q", args[2].text)
 		return
 	}
-
-	rep := Replace{OldPath: args[0].text, Pos: directive.pos}
-	if arrow == 2 {
-		rep.OldVersion = args[1].text
-	}
-	right := args[arrow+1:]
-	if right[0].text == "local" {
-		if len(right) != 2 {
-			diagnostics.Add(right[0].pos, "local replacement expects exactly one directory")
-			return
-		}
-		rep.LocalPath = right[1].text
-		f.Replaces = append(f.Replaces, rep)
-		return
-	}
-	if len(right) == 1 && looksLikeLocalPath(right[0].text) {
-		rep.LocalPath = right[0].text
-		f.Replaces = append(f.Replaces, rep)
-		return
-	}
-
-	rep.NewPath = right[0].text
-	i := 1
-	if i < len(right) && right[i].text != "from" {
-		rep.NewVersion = right[i].text
-		i++
-	}
-	if i < len(right) {
-		source, next, ok := parseSource(right, i, true, diagnostics, directive.pos)
-		if !ok {
-			return
-		}
-		rep.Source = source
-		i = next
-	}
-	if i != len(right) {
-		diagnostics.Add(right[i].pos, "unexpected replacement argument %q", right[i].text)
-		return
-	}
-	f.Replaces = append(f.Replaces, rep)
-}
-
-func parseSource(tokens []token, at int, withFrom bool, diagnostics *Diagnostics, pos Position) (*Source, int, bool) {
-	if withFrom {
-		if at >= len(tokens) || tokens[at].text != "from" {
-			if at < len(tokens) {
-				diagnostics.Add(tokens[at].pos, "expected from; got %q", tokens[at].text)
-			} else {
-				diagnostics.Add(pos, "expected source after from")
-			}
-			return nil, at, false
-		}
-		at++
-	}
-	if len(tokens)-at < 2 {
-		diagnostics.Add(pos, "source expects a kind and URL")
-		return nil, at, false
-	}
-	kindToken, urlToken := tokens[at], tokens[at+1]
-	kind := SourceKind(kindToken.text)
-	if kind != SourceGit && kind != SourceRegistry {
-		diagnostics.Add(kindToken.pos, "unsupported source kind %q (want git or registry)", kindToken.text)
-		return nil, at, false
-	}
-	source := &Source{Kind: kind, URL: urlToken.text}
-	at += 2
-	if at < len(tokens) && tokens[at].text == "subdir" {
-		if at+1 >= len(tokens) {
-			diagnostics.Add(tokens[at].pos, "subdir expects a directory")
-			return nil, at, false
-		}
-		source.Subdir = tokens[at+1].text
-		at += 2
-	}
-	return source, at, true
-}
-
-func looksLikeLocalPath(path string) bool {
-	return path == "." || path == ".." || strings.HasPrefix(path, "./") ||
-		strings.HasPrefix(path, "../") || filepath.IsAbs(path) || filepath.VolumeName(path) != ""
+	f.Replaces = append(f.Replaces, Replace{
+		Repo:      args[0].text,
+		LocalPath: args[3].text,
+		Pos:       directive.pos,
+	})
 }
 
 func plural(n int) string {

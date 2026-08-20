@@ -1,8 +1,11 @@
 package source
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,84 +15,270 @@ import (
 	"golang.org/x/mod/module"
 )
 
-func TestGitResolveRejectsPatchWithoutCurrentVersion(t *testing.T) {
-	t.Parallel()
-	fetcher, err := NewGit(filepath.Join(t.TempDir(), "repository-that-does-not-exist"), GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = fetcher.Resolve(context.Background(), "example.com/acme/skills", "patch")
-	if !errors.Is(err, ErrPatchRequiresCurrentVersion) {
-		t.Fatalf("Resolve patch error = %v, want ErrPatchRequiresCurrentVersion", err)
-	}
-}
-
-func TestGitResolveAndFetch(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
-	repository := t.TempDir()
-	runTestGit(t, repository, "init", "-q")
-	runTestGit(t, repository, "config", "user.name", "Skillmod Test")
-	runTestGit(t, repository, "config", "user.email", "skillmod@example.invalid")
-	writeTestFile(t, filepath.Join(repository, "skill.mod"), "module example.com/acme/skills\n")
-	writeTestFile(t, filepath.Join(repository, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Reviews code\n---\n")
+func TestGitResolveAndFetchRepositorySnapshot(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "repository without a skill.mod\n")
+	writeTestFile(t, filepath.Join(repository, "catalog", "review", "SKILL.md"), "---\nname: review\ndescription: Reviews code\n---\n")
 	runTestGit(t, repository, "add", ".")
 	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-01-02T03:04:05Z", "GIT_COMMITTER_DATE=2025-01-02T03:04:05Z"}, "commit", "-qm", "initial")
-	runTestGit(t, repository, "tag", "v1.0.0")
+	runTestGit(t, repository, "tag", "v2.0.0")
 
-	writeTestFile(t, filepath.Join(repository, "skills", "review", "notes.txt"), "new revision\n")
+	writeTestFile(t, filepath.Join(repository, "catalog", "review", "notes.txt"), "new revision\n")
 	runTestGit(t, repository, "add", ".")
 	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-02-03T04:05:06Z", "GIT_COMMITTER_DATE=2025-02-03T04:05:06Z"}, "commit", "-qm", "next")
+	runTestGit(t, repository, "tag", "release/next")
+	runTestGit(t, repository, "branch", "work")
+	fullRevision := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
 
 	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	latest, err := fetcher.Resolve(ctx, "example.com/acme/skills", "latest")
+	const identity = "example.com/acme/skills" // deliberately lacks a /v2 suffix
+
+	versions, err := fetcher.List(ctx, identity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if latest.Version != "v1.0.0" {
-		t.Fatalf("latest version = %q, want v1.0.0", latest.Version)
+	if len(versions) != 1 || versions[0].Version != "v2.0.0" {
+		t.Fatalf("versions = %#v, want v2.0.0 without path-major filtering", versions)
 	}
-	pseudo, err := fetcher.Resolve(ctx, "example.com/acme/skills", "HEAD")
+	latest, err := fetcher.Resolve(ctx, identity, "latest")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(pseudo.Version, "v1.0.1-0.20250203040506-") {
-		t.Fatalf("pseudo-version = %q", pseudo.Version)
+	if latest.Version != "v2.0.0" {
+		t.Fatalf("latest version = %q, want v2.0.0", latest.Version)
 	}
-	artifact, err := fetcher.Fetch(ctx, "example.com/acme/skills", pseudo.Version)
+
+	byTag, err := fetcher.Resolve(ctx, identity, "release/next")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(artifact.Mod) != "module example.com/acme/skills\n" {
-		t.Fatalf("unexpected manifest: %q", artifact.Mod)
+	if !strings.HasPrefix(byTag.Version, "v0.0.0-20250203040506-") || byTag.Revision != fullRevision {
+		t.Fatalf("arbitrary tag resolved to %#v", byTag)
 	}
-	if len(artifact.Zip) == 0 || artifact.Revision == "" {
-		t.Fatal("fetch returned incomplete artifact")
+	byCommit, err := fetcher.Resolve(ctx, identity, fullRevision)
+	if err != nil {
+		t.Fatal(err)
 	}
-	forged := module.PseudoVersion("v1", "v1.9.0", pseudo.Time, shortRevision(pseudo.Revision))
-	if _, err := fetcher.Resolve(ctx, "example.com/acme/skills", forged); err == nil || !strings.Contains(err.Error(), "not canonical") {
+	if byCommit != byTag {
+		t.Fatalf("full commit resolution = %#v, tag resolution = %#v", byCommit, byTag)
+	}
+
+	for query, want := range map[string]string{
+		"work":                 "branches",
+		fullRevision[:12]:      "abbreviated commit IDs",
+		"refs/heads/work":      "branches",
+		"not a valid tag name": "unsupported",
+	} {
+		if _, err := fetcher.Resolve(ctx, identity, query); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Resolve(%q) error = %v, want text %q", query, err, want)
+		}
+	}
+
+	artifact, err := fetcher.Fetch(ctx, identity, byTag.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if artifact.ModulePath != identity || artifact.Version != byTag.Version || artifact.Revision != fullRevision || len(artifact.Zip) == 0 {
+		t.Fatalf("fetch returned incomplete snapshot: %#v", artifact)
+	}
+	assertZipHasSuffixes(t, artifact.Zip, "/README.md", "/catalog/review/SKILL.md", "/catalog/review/notes.txt")
+
+	// A newly added, higher tag on an ancestor must not invalidate a pseudo-
+	// version that already names this immutable revision and its original base.
+	runTestGit(t, repository, "tag", "v9.0.0", "HEAD~1")
+	locked, err := fetcher.Resolve(ctx, identity, byTag.Version)
+	if err != nil {
+		t.Fatalf("resolve locked pseudo-version after adding ancestor tag: %v", err)
+	}
+	if locked != byTag {
+		t.Fatalf("locked pseudo-version changed: got %#v, want %#v", locked, byTag)
+	}
+
+	forged := module.PseudoVersion("v2", "v2.9.0", byTag.Time, shortRevision(byTag.Revision))
+	if _, err := fetcher.Resolve(ctx, identity, forged); err == nil || !strings.Contains(err.Error(), "not canonical") {
 		t.Fatalf("Resolve accepted forged pseudo-version %q: %v", forged, err)
 	}
 }
 
-func TestGitLatestPrefersReleaseAndFiltersNonCanonicalTags(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
+func TestGitFullCommitCannotBeShadowedByHexTag(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "first\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-05-06T07:08:09Z", "GIT_COMMITTER_DATE=2025-05-06T07:08:09Z"}, "commit", "-qm", "first")
+	first := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+	writeTestFile(t, filepath.Join(repository, "README.md"), "second\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-06-07T08:09:10Z", "GIT_COMMITTER_DATE=2025-06-07T08:09:10Z"}, "commit", "-qm", "second")
+	second := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+	runTestGit(t, repository, "tag", first, second)
+
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
 	}
-	repository := t.TempDir()
-	runTestGit(t, repository, "init", "-q")
-	runTestGit(t, repository, "config", "user.name", "Skillmod Test")
-	runTestGit(t, repository, "config", "user.email", "skillmod@example.invalid")
-	writeTestFile(t, filepath.Join(repository, "skill.mod"), "module example.com/acme/skills\n")
-	writeTestFile(t, filepath.Join(repository, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Reviews code\n---\n")
+	resolved, err := fetcher.Resolve(context.Background(), "example.com/acme/skills", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Revision != first {
+		t.Fatalf("full commit resolved to tag target %s, want commit %s", resolved.Revision, first)
+	}
+}
+
+func TestGitPseudoVersionSurvivesDeletedAncestorTagInFreshCache(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "tagged base\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-07-01T01:02:03Z", "GIT_COMMITTER_DATE=2025-07-01T01:02:03Z"}, "commit", "-qm", "tagged base")
+	runTestGit(t, repository, "tag", "v3.2.1")
+	writeTestFile(t, filepath.Join(repository, "README.md"), "locked commit\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-07-02T01:02:03Z", "GIT_COMMITTER_DATE=2025-07-02T01:02:03Z"}, "commit", "-qm", "locked commit")
+	fullRevision := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+
+	first, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "first-vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identity = "example.com/acme/tag-independent-pseudo"
+	locked, err := first.Resolve(context.Background(), identity, fullRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(locked.Version, "v0.0.0-20250702010203-") {
+		t.Fatalf("full commit resolved to %q, want a tag-independent v0 pseudo-version", locked.Version)
+	}
+
+	runTestGit(t, repository, "tag", "-d", "v3.2.1")
+	second, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "second-vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := second.Resolve(context.Background(), identity, locked.Version)
+	if err != nil {
+		t.Fatalf("resolve locked pseudo-version after deleting ancestor tag: %v", err)
+	}
+	if resolved != locked {
+		t.Fatalf("resolved pseudo-version after deleting ancestor tag = %#v, want %#v", resolved, locked)
+	}
+}
+
+func TestGitPseudoVersionCannotBeShadowedByHexTag(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "locked commit\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-07-03T01:02:03Z", "GIT_COMMITTER_DATE=2025-07-03T01:02:03Z"}, "commit", "-qm", "locked commit")
+	lockedRevision := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+
+	first, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identity = "example.com/acme/tag-shadow"
+	locked, err := first.Resolve(context.Background(), identity, lockedRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFile(t, filepath.Join(repository, "README.md"), "tag target\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-07-04T01:02:03Z", "GIT_COMMITTER_DATE=2025-07-04T01:02:03Z"}, "commit", "-qm", "tag target")
+	runTestGit(t, repository, "tag", shortRevision(lockedRevision), "HEAD")
+
+	resolved, err := first.Resolve(context.Background(), identity, locked.Version)
+	if err != nil {
+		t.Fatalf("resolve locked pseudo-version shadowed by a hex tag: %v", err)
+	}
+	if resolved != locked {
+		t.Fatalf("shadowed pseudo-version resolved to %#v, want %#v", resolved, locked)
+	}
+}
+
+func TestGitIgnoresReplacementRefs(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "locked tree\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-07-05T01:02:03Z", "GIT_COMMITTER_DATE=2025-07-05T01:02:03Z"}, "commit", "-qm", "locked commit")
+	lockedRevision := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+
+	writeTestFile(t, filepath.Join(repository, "README.md"), "replacement tree\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-07-06T01:02:03Z", "GIT_COMMITTER_DATE=2025-07-06T01:02:03Z"}, "commit", "-qm", "replacement commit")
+	replacementRevision := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+	runTestGit(t, repository, "replace", lockedRevision, replacementRevision)
+
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identity = "example.com/acme/replacement-ref"
+	resolved, err := fetcher.Resolve(context.Background(), identity, lockedRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolved.Time.Format("20060102150405"); got != "20250705010203" {
+		t.Fatalf("locked revision time = %s, want original commit time", got)
+	}
+	artifact, err := fetcher.Fetch(context.Background(), identity, resolved.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(artifact.Zip), int64(len(artifact.Zip)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range reader.File {
+		if !strings.HasSuffix(file.Name, "/README.md") {
+			continue
+		}
+		entry, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, readErr := io.ReadAll(entry)
+		closeErr := entry.Close()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if string(data) != "locked tree\n" {
+			t.Fatalf("locked revision archived replacement content %q", data)
+		}
+		return
+	}
+	t.Fatal("snapshot archive has no README.md")
+}
+
+func TestSelectDisambiguatedCommitRejectsAmbiguousCommitPrefix(t *testing.T) {
+	const prefix = "0123456789ab"
+	candidates := []string{
+		prefix + "0000000000000000000000000000",
+		prefix + "1111111111111111111111111111",
+	}
+	_, err := selectDisambiguatedCommit(prefix, candidates, func(string) (string, error) { return "commit", nil })
+	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("selectDisambiguatedCommit error = %v, want ambiguous", err)
+	}
+}
+
+func TestGitLatestPrefersReleaseAndListsOnlyCanonicalSemverTags(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "test\n")
 	runTestGit(t, repository, "add", ".")
 	runTestGit(t, repository, "commit", "-qm", "initial")
-	for _, tag := range []string{"v1.0.0", "v1.1.0-rc.1", "v1.2", "v1.3.0+build"} {
+	for _, tag := range []string{"v9.0.0", "v10.0.0-rc.1", "v11.0", "v12.0.0+build"} {
 		runTestGit(t, repository, "tag", tag)
 	}
 
@@ -98,42 +287,172 @@ func TestGitLatestPrefersReleaseAndFiltersNonCanonicalTags(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	versions, err := fetcher.List(ctx, "example.com/acme/skills")
+	const identity = "example.com/acme/skills/v42"
+	versions, err := fetcher.List(ctx, identity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := len(versions), 2; got != want {
-		t.Fatalf("List returned %d canonical versions, want %d: %#v", got, want, versions)
+	if len(versions) != 2 || versions[0].Version != "v10.0.0-rc.1" || versions[1].Version != "v9.0.0" {
+		t.Fatalf("canonical versions = %#v", versions)
 	}
-	latest, err := fetcher.Resolve(ctx, "example.com/acme/skills", "latest")
+	latest, err := fetcher.Resolve(ctx, identity, "latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.Version != "v9.0.0" {
+		t.Fatalf("latest release = %q, want v9.0.0", latest.Version)
+	}
+	prerelease, err := fetcher.Resolve(ctx, identity, "v10.0.0-rc.1")
+	if err != nil || prerelease.Version != "v10.0.0-rc.1" {
+		t.Fatalf("exact prerelease = %#v, %v", prerelease, err)
+	}
+	for _, arbitraryTag := range []string{"v11.0", "v12.0.0+build"} {
+		resolved, err := fetcher.Resolve(ctx, identity, arbitraryTag)
+		if err != nil {
+			t.Fatalf("Resolve arbitrary tag %q: %v", arbitraryTag, err)
+		}
+		if !module.IsPseudoVersion(resolved.Version) {
+			t.Fatalf("arbitrary tag %q resolved to non-pseudo-version %q", arbitraryTag, resolved.Version)
+		}
+	}
+}
+
+func TestGitLatestSkipsSemanticTagThatDoesNotPointToCommit(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "test\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGit(t, repository, "commit", "-qm", "initial")
+	runTestGit(t, repository, "tag", "v1.0.0")
+	blob := strings.TrimSpace(runTestGitOutput(t, repository, "hash-object", "-w", "README.md"))
+	runTestGit(t, repository, "tag", "v9.0.0", blob)
+
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identity = "example.com/acme/non-commit-tag"
+	versions, err := fetcher.List(context.Background(), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) != 1 || versions[0].Version != "v1.0.0" {
+		t.Fatalf("versions = %#v, want only v1.0.0", versions)
+	}
+	latest, err := fetcher.Resolve(context.Background(), identity, "latest")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if latest.Version != "v1.0.0" {
-		t.Fatalf("latest version = %q, want stable v1.0.0", latest.Version)
+		t.Fatalf("latest = %#v, want v1.0.0", latest)
 	}
-	prerelease, err := fetcher.Resolve(ctx, "example.com/acme/skills", "v1.1.0-rc.1")
+	_, err = fetcher.Resolve(context.Background(), identity, "v9.0.0")
+	var notFound *NotFoundError
+	if !errors.As(err, &notFound) {
+		t.Fatalf("exact non-commit tag error = %v, want NotFound", err)
+	}
+}
+
+func TestGitLatestFallsBackToHEADWithoutSemverTags(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "first\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-03-04T05:06:07Z", "GIT_COMMITTER_DATE=2025-03-04T05:06:07Z"}, "commit", "-qm", "first")
+	runTestGit(t, repository, "tag", "spring-release")
+	writeTestFile(t, filepath.Join(repository, "README.md"), "head\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-04-05T06:07:08Z", "GIT_COMMITTER_DATE=2025-04-05T06:07:08Z"}, "commit", "-qm", "head")
+	head := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prerelease.Version != "v1.1.0-rc.1" {
-		t.Fatalf("exact prerelease = %q", prerelease.Version)
+	latest, err := fetcher.Resolve(context.Background(), "example.com/acme/untagged", "latest")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := fetcher.Resolve(ctx, "example.com/acme/skills", "v1.2"); err == nil || !strings.Contains(err.Error(), "not canonical") {
-		t.Fatalf("Resolve accepted non-canonical version: %v", err)
+	if latest.Revision != head || !strings.HasPrefix(latest.Version, "v0.0.0-20250405060708-") {
+		t.Fatalf("latest fallback = %#v", latest)
+	}
+	if _, err := fetcher.Resolve(context.Background(), "example.com/acme/untagged", "HEAD"); err == nil || !strings.Contains(err.Error(), "branches") {
+		t.Fatalf("explicit HEAD query was not rejected: %v", err)
+	}
+}
+
+func TestGitRefreshPrunesDeletedSemanticTags(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "tag pruning\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGit(t, repository, "commit", "-qm", "initial")
+	runTestGit(t, repository, "tag", "v1.0.0")
+	runTestGit(t, repository, "tag", "v2.0.0")
+
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identity = "example.com/acme/pruned-tags"
+	versions, err := fetcher.List(context.Background(), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) != 2 || versions[0].Version != "v2.0.0" || versions[1].Version != "v1.0.0" {
+		t.Fatalf("initial versions = %#v", versions)
+	}
+
+	runTestGit(t, repository, "tag", "-d", "v2.0.0")
+	versions, err = fetcher.List(context.Background(), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) != 1 || versions[0].Version != "v1.0.0" {
+		t.Fatalf("versions after deleting v2.0.0 = %#v, want only v1.0.0", versions)
+	}
+}
+
+func TestGitLatestTracksChangedRemoteHEAD(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "README.md"), "old default\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-06-01T01:02:03Z", "GIT_COMMITTER_DATE=2025-06-01T01:02:03Z"}, "commit", "-qm", "old default")
+
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identity = "example.com/acme/default-head"
+	initial, err := fetcher.Resolve(context.Background(), identity, "latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runTestGit(t, repository, "checkout", "-qb", "next-default")
+	writeTestFile(t, filepath.Join(repository, "README.md"), "new default\n")
+	runTestGit(t, repository, "add", ".")
+	runTestGitEnv(t, repository, []string{"GIT_AUTHOR_DATE=2025-06-02T01:02:03Z", "GIT_COMMITTER_DATE=2025-06-02T01:02:03Z"}, "commit", "-qm", "new default")
+	wantRevision := strings.TrimSpace(runTestGitOutput(t, repository, "rev-parse", "HEAD"))
+	if wantRevision == initial.Revision {
+		t.Fatal("test setup did not change source HEAD")
+	}
+
+	latest, err := fetcher.Resolve(context.Background(), identity, "latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.Revision != wantRevision {
+		t.Fatalf("latest revision after default-branch change = %s, want %s", latest.Revision, wantRevision)
 	}
 }
 
 func TestGitArchiveResourceLimits(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
-	repository := t.TempDir()
-	runTestGit(t, repository, "init", "-q")
-	runTestGit(t, repository, "config", "user.name", "Skillmod Test")
-	runTestGit(t, repository, "config", "user.email", "skillmod@example.invalid")
-	writeTestFile(t, filepath.Join(repository, "skill.mod"), "module example.com/acme/limited\n")
-	writeTestFile(t, filepath.Join(repository, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Reviews code\n---\n")
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "catalog", "review", "SKILL.md"), "---\nname: review\ndescription: Reviews code\n---\n")
+	writeTestFile(t, filepath.Join(repository, "README.md"), strings.Repeat("x", 1024))
 	runTestGit(t, repository, "add", ".")
 	runTestGit(t, repository, "commit", "-qm", "initial")
 	runTestGit(t, repository, "tag", "v1.0.0")
@@ -159,6 +478,25 @@ func TestGitArchiveResourceLimits(t *testing.T) {
 				t.Fatalf("Fetch error = %v, want %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestGitRejectsSymlinksInRepositorySnapshot(t *testing.T) {
+	requireTestGit(t)
+	repository := newTestRepository(t)
+	writeTestFile(t, filepath.Join(repository, "target.txt"), "target\n")
+	if err := os.Symlink("target.txt", filepath.Join(repository, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repository, "add", ".")
+	runTestGit(t, repository, "commit", "-qm", "initial")
+	runTestGit(t, repository, "tag", "v1.0.0")
+	fetcher, err := NewGit(repository, GitOptions{CacheDir: filepath.Join(t.TempDir(), "vcs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetcher.Fetch(context.Background(), "example.com/acme/symlink", "v1.0.0"); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("symlink Fetch error = %v", err)
 	}
 }
 
@@ -206,7 +544,8 @@ func TestNewGitTransportAllowlist(t *testing.T) {
 }
 
 func TestGitCommandRestrictsRemoteHelpers(t *testing.T) {
-	t.Parallel()
+	t.Setenv("GIT_ALLOW_PROTOCOL", "ext")
+	t.Setenv("GIT_NO_REPLACE_OBJECTS", "0")
 	readProtocol := func(t *testing.T, repositoryURL string) string {
 		t.Helper()
 		fetcher, err := NewGit(repositoryURL, GitOptions{CacheDir: t.TempDir()})
@@ -217,13 +556,27 @@ func TestGitCommandRestrictsRemoteHelpers(t *testing.T) {
 		if len(command.Args) < 4 || command.Args[1] != "-c" || command.Args[2] != "http.followRedirects=false" {
 			t.Fatalf("git command lacks redirect restriction: %v", command.Args)
 		}
+		protocol := ""
+		replacementSettings := 0
 		for _, value := range command.Env {
-			if strings.HasPrefix(value, "GIT_ALLOW_PROTOCOL=") {
-				return strings.TrimPrefix(value, "GIT_ALLOW_PROTOCOL=")
+			key, setting, _ := strings.Cut(value, "=")
+			switch {
+			case strings.EqualFold(key, "GIT_ALLOW_PROTOCOL"):
+				protocol = setting
+			case strings.EqualFold(key, "GIT_NO_REPLACE_OBJECTS"):
+				replacementSettings++
+				if setting != "1" {
+					t.Fatalf("GIT_NO_REPLACE_OBJECTS = %q, want 1", setting)
+				}
 			}
 		}
-		t.Fatal("git command has no protocol allowlist")
-		return ""
+		if protocol == "" {
+			t.Fatal("git command has no protocol allowlist")
+		}
+		if replacementSettings != 1 {
+			t.Fatalf("git command has %d GIT_NO_REPLACE_OBJECTS settings, want 1", replacementSettings)
+		}
+		return protocol
 	}
 	if got := readProtocol(t, "https://github.com/acme/skills.git"); got != "file:https:ssh" {
 		t.Fatalf("HTTPS protocol allowlist = %q", got)
@@ -233,9 +586,67 @@ func TestGitCommandRestrictsRemoteHelpers(t *testing.T) {
 	}
 }
 
+func assertZipHasSuffixes(t *testing.T, archive []byte, suffixes ...string) {
+	t.Helper()
+	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := make(map[string]bool, len(suffixes))
+	for _, file := range reader.File {
+		entry, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, entry); err != nil {
+			entry.Close()
+			t.Fatal(err)
+		}
+		if err := entry.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, suffix := range suffixes {
+			if strings.HasSuffix(file.Name, suffix) {
+				found[suffix] = true
+			}
+		}
+	}
+	for _, suffix := range suffixes {
+		if !found[suffix] {
+			t.Errorf("snapshot archive has no entry ending in %q", suffix)
+		}
+	}
+}
+
+func requireTestGit(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+}
+
+func newTestRepository(t *testing.T) string {
+	t.Helper()
+	repository := t.TempDir()
+	runTestGit(t, repository, "init", "-q")
+	runTestGit(t, repository, "config", "user.name", "Skillmod Test")
+	runTestGit(t, repository, "config", "user.email", "skillmod@example.invalid")
+	return repository
+}
+
 func runTestGit(t *testing.T, directory string, args ...string) {
 	t.Helper()
 	runTestGitEnv(t, directory, nil, args...)
+}
+
+func runTestGitOutput(t *testing.T, directory string, args ...string) string {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", directory}, args...)...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, output)
+	}
+	return string(output)
 }
 
 func runTestGitEnv(t *testing.T, directory string, environment []string, args ...string) {

@@ -14,8 +14,10 @@ import (
 	"github.com/suhaibinator/skillmod/internal/config"
 	"github.com/suhaibinator/skillmod/internal/modcache"
 	"github.com/suhaibinator/skillmod/internal/modfile"
+	"github.com/suhaibinator/skillmod/internal/repopath"
 	"github.com/suhaibinator/skillmod/internal/sumfile"
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 )
 
 const maxGCMetadataBytes = 1 << 20
@@ -54,6 +56,13 @@ func (c *command) cache(args []string) error {
 	paths, err := config.UserPaths()
 	if err != nil {
 		return err
+	}
+	if *remove {
+		lease, err := modcache.AcquireLease(paths.ModCache(), true)
+		if err != nil {
+			return err
+		}
+		defer lease.Close()
 	}
 	candidates, discoveryProblems := discoverCacheCandidates(paths.ModCache())
 	reachability := collectCacheReachability(paths, candidates)
@@ -94,9 +103,9 @@ func (c *command) cache(args []string) error {
 		}
 	}
 	if *remove {
-		fmt.Fprintf(c.stdout, "removed %d unreferenced module versions (%d bytes)\n", len(unreferenced), bytes)
+		fmt.Fprintf(c.stdout, "removed %d unreferenced repository snapshots (%d bytes)\n", len(unreferenced), bytes)
 	} else {
-		fmt.Fprintf(c.stdout, "dry run: %d unreferenced module versions (%d bytes); rerun with --delete to remove them\n", len(unreferenced), bytes)
+		fmt.Fprintf(c.stdout, "dry run: %d unreferenced repository snapshots (%d bytes); rerun with --delete to remove them\n", len(unreferenced), bytes)
 	}
 	return nil
 }
@@ -104,14 +113,14 @@ func (c *command) cache(args []string) error {
 func discoverCacheCandidates(cacheRoot string) ([]cacheGCCandidate, []string) {
 	root, err := filepath.Abs(cacheRoot)
 	if err != nil {
-		return nil, []string{fmt.Sprintf("resolve module cache: %v", err)}
+		return nil, []string{fmt.Sprintf("resolve repository cache: %v", err)}
 	}
 	if resolved, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
 		root = resolved
 	} else if errors.Is(resolveErr, os.ErrNotExist) {
 		return nil, nil
 	} else {
-		return nil, []string{fmt.Sprintf("resolve module cache: %v", resolveErr)}
+		return nil, []string{fmt.Sprintf("resolve repository cache: %v", resolveErr)}
 	}
 	var candidates []cacheGCCandidate
 	var problems []string
@@ -157,7 +166,7 @@ func discoverCacheCandidates(cacheRoot string) ([]cacheGCCandidate, []string) {
 			problems = append(problems, fmt.Sprintf("decode cache metadata %s: %v", path, err))
 			return nil
 		}
-		if cached.Hash == "" || cached.ModHash == "" {
+		if cached.Hash == "" {
 			problems = append(problems, fmt.Sprintf("cache metadata is incomplete: %s", path))
 			return nil
 		}
@@ -177,7 +186,7 @@ func discoverCacheCandidates(cacheRoot string) ([]cacheGCCandidate, []string) {
 		}
 		size, err := safeTreeSize(directory)
 		if err != nil {
-			problems = append(problems, fmt.Sprintf("inspect cached module %s@%s: %v", cached.ModulePath, cached.Version, err))
+			problems = append(problems, fmt.Sprintf("inspect cached repository %s@%s: %v", cached.ModulePath, cached.Version, err))
 			return nil
 		}
 		seenKeys[key] = directory
@@ -186,7 +195,7 @@ func discoverCacheCandidates(cacheRoot string) ([]cacheGCCandidate, []string) {
 		return nil
 	})
 	if err != nil {
-		problems = append(problems, fmt.Sprintf("walk module cache: %v", err))
+		problems = append(problems, fmt.Sprintf("walk repository cache: %v", err))
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].dir < candidates[j].dir })
 	sort.Strings(problems)
@@ -284,25 +293,8 @@ func protectManifestPath(reachability *cacheGCReachability, path string, overlay
 		reachability.problems = append(reachability.problems, fmt.Sprintf("read manifest %s: %v", path, err))
 		return
 	}
-	for _, requirement := range manifest.Requires {
-		protectCacheVersion(reachability, requirement.Path, requirement.Version)
-	}
-	for _, pin := range manifest.Pins {
-		protectCacheVersion(reachability, pin.Path, pin.Version)
-	}
-	for _, replacement := range manifest.Replaces {
-		if replacement.OldVersion != "" {
-			protectCacheVersion(reachability, replacement.OldPath, replacement.OldVersion)
-		}
-		if replacement.NewPath != "" {
-			version := replacement.NewVersion
-			if version == "" {
-				version = replacement.OldVersion
-			}
-			if version != "" {
-				protectCacheVersion(reachability, replacement.NewPath, version)
-			}
-		}
+	for _, repo := range manifest.Repos {
+		protectCacheVersion(reachability, repo.Path, repo.Version)
 	}
 }
 
@@ -328,10 +320,13 @@ func cacheModuleKey(modulePath, version string) string {
 }
 
 func expectedCacheVersionDir(root, modulePath, version string) (string, error) {
-	if err := module.Check(modulePath, version); err != nil {
+	if err := repopath.Check(modulePath); err != nil {
 		return "", err
 	}
-	escapedPath, err := module.EscapePath(modulePath)
+	if !semver.IsValid(version) || semver.Canonical(version) != version {
+		return "", fmt.Errorf("invalid canonical repository version %q", version)
+	}
+	escapedPath, err := repopath.Escape(modulePath)
 	if err != nil {
 		return "", err
 	}

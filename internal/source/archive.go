@@ -11,27 +11,29 @@ import (
 	"strings"
 	"time"
 
+	"github.com/suhaibinator/skillmod/internal/repopath"
 	"golang.org/x/mod/module"
 )
 
-// File is a regular file in a source tree. Names always use slash separators
-// and are relative to the module root.
+// File is a regular file in a repository tree. Names always use slash
+// separators and are relative to the repository root.
 type File struct {
 	Name string
 	Mode fs.FileMode
 	Data []byte
 }
 
-// BuildZip creates a byte-for-byte deterministic, Go-proxy-compatible module
-// archive. Timestamps, owner metadata, compression, and ordering are fixed.
+// BuildZip creates a byte-for-byte deterministic repository snapshot using a
+// Go-module-compatible archive prefix. Timestamps, owner metadata,
+// compression, and ordering are fixed.
 func BuildZip(modulePath, version string, files []File) ([]byte, error) {
-	escapedPath, err := module.EscapePath(modulePath)
+	escapedPath, err := repopath.Escape(modulePath)
 	if err != nil {
-		return nil, fmt.Errorf("escape module path: %w", err)
+		return nil, fmt.Errorf("escape repository identity: %w", err)
 	}
 	escapedVersion, err := module.EscapeVersion(version)
 	if err != nil {
-		return nil, fmt.Errorf("escape module version: %w", err)
+		return nil, fmt.Errorf("escape repository version: %w", err)
 	}
 	prefix := escapedPath + "@" + escapedVersion + "/"
 

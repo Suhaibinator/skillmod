@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/suhaibinator/skillmod/internal/config"
-	"golang.org/x/mod/module"
+	"github.com/suhaibinator/skillmod/internal/repopath"
 )
 
 func (c *command) run(ctx context.Context, args []string) error {
@@ -37,34 +37,25 @@ func (c *command) run(ctx context.Context, args []string) error {
 }
 
 func (c *command) help() {
-	fmt.Fprint(c.stdout, `skillmod manages versioned Agent Skill dependencies.
+	fmt.Fprint(c.stdout, `skillmod maps versioned Git repository skills into agent workspaces.
 
 Usage:
   skillmod <command> [arguments]
 
-Core commands:
-  init       initialize a skill.mod file
-  get        add, update, or remove a selected skill
-  sync       resolve, cache, and link the effective skill set
-  download   resolve and cache without changing agent links
-  update     update selected modules within their major version
-  pin        pin a module to an exact version
-  exclude    exclude one module version
-  replace    redirect a module to a local directory or another source
-  disable    disable a skill in a local overlay
-  list       list modules or effective skills
-  diff       compare immutable module versions without executing skill content
-  graph      print the resolved dependency graph
-  why        explain why a skill is selected
-  verify     verify sums, cache content, and managed links
-  tidy       remove unused requirements and sums
-  cache gc   find or explicitly delete unreferenced cached versions
-  publish    publish to an optional registry
-  search     search a configured registry
-  auth       save or remove registry credentials
-  env        print skillmod paths and configuration
-
-Run "skillmod <command> -h" for command-specific help.
+Commands:
+  init       initialize skill.mod
+  get        add or update an immutable Git repository
+  map        map a repository directory to a local skill alias
+  sync       download, verify, and reconcile skill links
+  download   download and verify without changing links
+  update     update repositories to newer semantic tags
+  replace    use a local repository checkout
+  list       list effective repositories or mappings
+  diff       compare two immutable repository versions
+  verify     verify sums, cached trees, mapped skills, and links
+  tidy       remove unused repositories and stale sums
+  cache gc   report or delete unreferenced cached snapshots
+  env        print cache, configuration, and state paths
 `)
 }
 
@@ -75,31 +66,24 @@ func (c *command) env(args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: skillmod env [--json]")
+	}
 	paths, err := config.UserPaths()
 	if err != nil {
 		return err
 	}
-	values := map[string]string{
-		"SKILLMODCACHE":     paths.Cache,
-		"SKILLMODCONFIG":    paths.Config,
-		"SKILLMODSTATE":     paths.State,
-		"SKILLMOD_REGISTRY": os.Getenv("SKILLMOD_REGISTRY"),
-		"SKILLPROXY":        os.Getenv("SKILLPROXY"),
-	}
+	values := struct {
+		Cache  string `json:"SKILLMODCACHE"`
+		Config string `json:"SKILLMODCONFIG"`
+		State  string `json:"SKILLMODSTATE"`
+	}{paths.Cache, paths.Config, paths.State}
 	if *jsonOutput {
 		encoder := json.NewEncoder(c.stdout)
 		encoder.SetIndent("", "  ")
-		return encoder.Encode(struct {
-			Cache    string `json:"SKILLMODCACHE"`
-			Config   string `json:"SKILLMODCONFIG"`
-			State    string `json:"SKILLMODSTATE"`
-			Registry string `json:"SKILLMOD_REGISTRY"`
-			Proxy    string `json:"SKILLPROXY"`
-		}{values["SKILLMODCACHE"], values["SKILLMODCONFIG"], values["SKILLMODSTATE"], values["SKILLMOD_REGISTRY"], values["SKILLPROXY"]})
+		return encoder.Encode(values)
 	}
-	for _, key := range []string{"SKILLMODCACHE", "SKILLMODCONFIG", "SKILLMODSTATE", "SKILLMOD_REGISTRY", "SKILLPROXY"} {
-		fmt.Fprintf(c.stdout, "%s=%q\n", key, values[key])
-	}
+	fmt.Fprintf(c.stdout, "SKILLMODCACHE=%q\nSKILLMODCONFIG=%q\nSKILLMODSTATE=%q\n", values.Cache, values.Config, values.State)
 	return nil
 }
 
@@ -131,11 +115,10 @@ func (c *command) init(ctx context.Context, args []string) error {
 	if modulePath == "" {
 		return errors.New("module path is required when it cannot be inferred from the Git remote")
 	}
-	if err := module.CheckPath(modulePath); err != nil {
+	if err := repopath.Check(modulePath); err != nil {
 		return fmt.Errorf("invalid module path %q: %w", modulePath, err)
 	}
-	data := []byte(fmt.Sprintf("module %s\nskillmod 1\n", modulePath))
-	if err := writeNewFile(path, data); err != nil {
+	if err := writeNewFile(path, []byte(fmt.Sprintf("module %s\nskillmod 1\n", modulePath))); err != nil {
 		return err
 	}
 	fmt.Fprintf(c.stdout, "created %s\n", path)
@@ -149,8 +132,7 @@ func inferModulePath(ctx context.Context, dir string) string {
 	if err != nil {
 		return ""
 	}
-	remote := strings.TrimSpace(string(out))
-	remote = strings.TrimSuffix(remote, ".git")
+	remote := strings.TrimSuffix(strings.TrimSpace(string(out)), ".git")
 	if strings.HasPrefix(remote, "git@") {
 		parts := strings.SplitN(strings.TrimPrefix(remote, "git@"), ":", 2)
 		if len(parts) == 2 {
@@ -171,7 +153,7 @@ func writeNewFile(path string, data []byte) error {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
+		_ = f.Close()
 		return err
 	}
 	return f.Close()
@@ -181,43 +163,51 @@ func (c *command) runModuleCommand(ctx context.Context, name string, args []stri
 	switch name {
 	case "get":
 		return c.get(ctx, args)
-	case "update":
-		return c.update(ctx, args)
+	case "map":
+		return c.mapSkill(args)
 	case "sync":
 		return c.sync(ctx, args)
 	case "download":
 		return c.download(ctx, args)
+	case "update":
+		return c.update(ctx, args)
+	case "replace":
+		return c.replace(args)
 	case "list":
 		return c.list(ctx, args)
 	case "diff":
 		return c.diff(ctx, args)
-	case "graph":
-		return c.graph(ctx, args)
-	case "why":
-		return c.why(ctx, args)
 	case "verify":
 		return c.verify(ctx, args)
-	case "pin":
-		return c.pin(args)
-	case "unpin":
-		return c.pin(append([]string{"--remove"}, args...))
-	case "exclude":
-		return c.exclude(args)
-	case "replace":
-		return c.replace(args)
-	case "disable":
-		return c.disable(args)
 	case "tidy":
 		return c.tidy(ctx, args)
 	case "cache":
 		return c.cache(args)
-	case "publish":
-		return c.publish(ctx, args)
-	case "search":
-		return c.search(ctx, args)
-	case "auth":
-		return c.auth(args)
 	default:
 		return fmt.Errorf("unknown command %q; run skillmod help", name)
+	}
+}
+
+func findModuleRoot(start string) (string, error) {
+	if start == "" {
+		var err error
+		start, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return "", err
+	}
+	for {
+		if info, err := os.Stat(filepath.Join(dir, "skill.mod")); err == nil && !info.IsDir() {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("skill.mod not found; run skillmod init")
+		}
+		dir = parent
 	}
 }

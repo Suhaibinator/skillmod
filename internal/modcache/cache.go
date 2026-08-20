@@ -1,9 +1,8 @@
-// Package modcache installs verified immutable skill module versions in a
+// Package modcache installs verified immutable repository snapshots in a
 // shared per-user cache.
 package modcache
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/suhaibinator/skillmod/internal/repopath"
 	"github.com/suhaibinator/skillmod/internal/source"
 	"golang.org/x/mod/module"
 	"golang.org/x/mod/semver"
@@ -54,7 +54,6 @@ type Entry struct {
 	Origin     string    `json:"origin,omitempty"`
 	SourceKey  string    `json:"source_key,omitempty"`
 	Hash       string    `json:"hash"`
-	ModHash    string    `json:"mod_hash"`
 	Dir        string    `json:"-"`
 }
 
@@ -75,7 +74,7 @@ func New(root string) (*Cache, error) {
 	}
 	absolute, err := filepath.Abs(root)
 	if err != nil {
-		return nil, fmt.Errorf("resolve module cache path: %w", err)
+		return nil, fmt.Errorf("resolve repository cache path: %w", err)
 	}
 	return &Cache{Root: filepath.Clean(absolute)}, nil
 }
@@ -175,14 +174,8 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 
-	if artifact.ModulePath == "" || artifact.Version == "" {
-		return Entry{}, errors.New("artifact module path and version are required")
-	}
-	if err := module.Check(artifact.ModulePath, artifact.Version); err != nil {
-		return Entry{}, fmt.Errorf("invalid module identity: %w", err)
-	}
-	if semver.Canonical(artifact.Version) != artifact.Version {
-		return Entry{}, fmt.Errorf("module version %q is not canonical", artifact.Version)
+	if err := validateIdentity(artifact.ModulePath, artifact.Version); err != nil {
+		return Entry{}, err
 	}
 	finalDir, err := cache.versionDir(artifact.ModulePath, artifact.Version)
 	if err != nil {
@@ -192,13 +185,12 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 	if err != nil {
 		return Entry{}, fmt.Errorf("verify %s@%s: %w", artifact.ModulePath, artifact.Version, err)
 	}
-	modHash := HashMod(artifact.Mod)
 	if existing, lookupErr := cache.lookupAt(finalDir); lookupErr == nil {
 		if existing.ModulePath != artifact.ModulePath || existing.Version != artifact.Version {
 			return Entry{}, fmt.Errorf("cache metadata identity mismatch for %s@%s", artifact.ModulePath, artifact.Version)
 		}
-		if existing.Hash != hash || existing.ModHash != modHash {
-			return Entry{}, fmt.Errorf("checksum mismatch for immutable cached module %s@%s", artifact.ModulePath, artifact.Version)
+		if existing.Hash != hash {
+			return Entry{}, fmt.Errorf("checksum mismatch for immutable cached repository %s@%s", artifact.ModulePath, artifact.Version)
 		}
 		if artifact.SourceKey != "" && existing.SourceKey == "" {
 			// A legacy/unbound entry has just been re-fetched and proven equal.
@@ -221,11 +213,11 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 
 	parent := filepath.Dir(finalDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return Entry{}, fmt.Errorf("create module cache directory: %w", err)
+		return Entry{}, fmt.Errorf("create repository cache directory: %w", err)
 	}
 	staging, err := os.MkdirTemp(parent, ".install-")
 	if err != nil {
-		return Entry{}, fmt.Errorf("create module cache staging directory: %w", err)
+		return Entry{}, fmt.Errorf("create repository cache staging directory: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -238,19 +230,7 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 	if err := os.Mkdir(filesDir, 0o755); err != nil {
 		return Entry{}, err
 	}
-	foundManifest := false
 	_, err = inspectArchive(artifact.ModulePath, artifact.Version, artifact.Zip, cache.Limits, func(name string, mode fs.FileMode, data []byte) error {
-		if name == "skill.mod" {
-			foundManifest = true
-			// The sibling .mod response and the archive manifest must be the
-			// same bytes. HashMod intentionally normalizes line endings, but a
-			// lone carriage return can also change parser line boundaries (and
-			// therefore dependency semantics). A normalized-hash comparison is
-			// not a sufficient cross-artifact consistency check.
-			if !bytes.Equal(data, artifact.Mod) {
-				return errors.New("proxy .mod response does not match skill.mod in module archive")
-			}
-		}
 		destination := filepath.Join(filesDir, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 			return fmt.Errorf("create cache directory for %q: %w", name, err)
@@ -263,9 +243,6 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 	if err != nil {
 		return Entry{}, err
 	}
-	if !foundManifest {
-		return Entry{}, errors.New("module archive has no skill.mod at module root")
-	}
 	entry := Entry{
 		ModulePath: artifact.ModulePath,
 		Version:    artifact.Version,
@@ -274,7 +251,6 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 		Origin:     artifact.Origin,
 		SourceKey:  artifact.SourceKey,
 		Hash:       hash,
-		ModHash:    modHash,
 		Dir:        filesDir,
 	}
 	metadata, err := json.MarshalIndent(entry, "", "  ")
@@ -283,13 +259,10 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 	}
 	metadata = append(metadata, '\n')
 	if err := os.WriteFile(filepath.Join(staging, "metadata.json"), metadata, 0o644); err != nil {
-		return Entry{}, fmt.Errorf("write module cache metadata: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(staging, "skill.mod"), artifact.Mod, 0o644); err != nil {
-		return Entry{}, fmt.Errorf("write module cache manifest: %w", err)
+		return Entry{}, fmt.Errorf("write repository cache metadata: %w", err)
 	}
 	if err := makeReadOnly(staging); err != nil {
-		return Entry{}, fmt.Errorf("make cached module read-only: %w", err)
+		return Entry{}, fmt.Errorf("make cached repository read-only: %w", err)
 	}
 	if err := cache.Verify(entry); err != nil {
 		return Entry{}, fmt.Errorf("verify staged module: %w", err)
@@ -301,7 +274,7 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 	}
 	if err := os.Rename(staging, finalDir); err != nil {
 		if existing, lookupErr := cache.lookupAt(finalDir); lookupErr == nil {
-			if existing.Hash != hash || existing.ModHash != modHash {
+			if existing.Hash != hash {
 				return Entry{}, fmt.Errorf("checksum mismatch for concurrently installed module %s@%s", artifact.ModulePath, artifact.Version)
 			}
 			if verifyErr := cache.Verify(existing); verifyErr != nil {
@@ -314,7 +287,7 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 			}
 			return existing, nil
 		}
-		return Entry{}, fmt.Errorf("commit cached module: %w", err)
+		return Entry{}, fmt.Errorf("commit cached repository: %w", err)
 	}
 	committed = true
 	entry.Dir = filepath.Join(finalDir, "files")
@@ -329,11 +302,8 @@ func (cache *Cache) installValidated(artifact source.Artifact, validate EntryVal
 }
 
 func (cache *Cache) Lookup(modulePath, version string) (Entry, error) {
-	if err := module.Check(modulePath, version); err != nil {
-		return Entry{}, fmt.Errorf("invalid module identity: %w", err)
-	}
-	if semver.Canonical(version) != version {
-		return Entry{}, fmt.Errorf("module version %q is not canonical", version)
+	if err := validateIdentity(modulePath, version); err != nil {
+		return Entry{}, err
 	}
 	directory, err := cache.versionDir(modulePath, version)
 	if err != nil {
@@ -353,12 +323,12 @@ func (cache *Cache) Lookup(modulePath, version string) (Entry, error) {
 // metadata but intentionally does not hash every tree; Load/Ensure verifies the
 // selected entry before use.
 func (cache *Cache) List(modulePath string) ([]Entry, error) {
-	if err := module.CheckPath(modulePath); err != nil {
-		return nil, fmt.Errorf("invalid module path: %w", err)
+	if err := repopath.Check(modulePath); err != nil {
+		return nil, fmt.Errorf("invalid repository path: %w", err)
 	}
-	escapedPath, err := module.EscapePath(modulePath)
+	escapedPath, err := repopath.Escape(modulePath)
 	if err != nil {
-		return nil, fmt.Errorf("escape module path: %w", err)
+		return nil, fmt.Errorf("escape repository identity: %w", err)
 	}
 	versionsDir := filepath.Join(cache.Root, filepath.FromSlash(escapedPath), "@v")
 	directories, err := os.ReadDir(versionsDir)
@@ -374,7 +344,7 @@ func (cache *Cache) List(modulePath string) ([]Entry, error) {
 			continue
 		}
 		version, err := module.UnescapeVersion(directory.Name())
-		if err != nil || module.Check(modulePath, version) != nil || semver.Canonical(version) != version {
+		if err != nil || validateIdentity(modulePath, version) != nil {
 			continue
 		}
 		entry, err := cache.lookupAt(filepath.Join(versionsDir, directory.Name()))
@@ -399,41 +369,63 @@ func (cache *Cache) lookupAt(directory string) (Entry, error) {
 	}
 	var entry Entry
 	if err := json.Unmarshal(data, &entry); err != nil {
-		return Entry{}, fmt.Errorf("decode module cache metadata: %w", err)
+		return Entry{}, fmt.Errorf("decode repository cache metadata: %w", err)
 	}
 	entry.Dir = filepath.Join(directory, "files")
-	if entry.ModulePath == "" || entry.Version == "" || entry.Hash == "" || entry.ModHash == "" {
-		return Entry{}, fmt.Errorf("invalid module cache metadata in %s", directory)
+	if err := validateEntryMetadata(entry); err != nil {
+		return Entry{}, fmt.Errorf("invalid repository cache metadata in %s", directory)
 	}
 	return entry, nil
 }
 
 func (cache *Cache) Verify(entry Entry) error {
+	if err := validateEntryMetadata(entry); err != nil {
+		return fmt.Errorf("verify cached repository metadata: %w", err)
+	}
 	hash, err := HashDirectory(entry.Dir)
 	if err != nil {
-		return fmt.Errorf("verify cached module %s@%s: %w", entry.ModulePath, entry.Version, err)
+		return fmt.Errorf("verify cached repository %s@%s: %w", entry.ModulePath, entry.Version, err)
 	}
 	if hash != entry.Hash {
-		return fmt.Errorf("cached module %s@%s checksum mismatch: got %s, want %s", entry.ModulePath, entry.Version, hash, entry.Hash)
+		return fmt.Errorf("cached repository %s@%s checksum mismatch: got %s, want %s", entry.ModulePath, entry.Version, hash, entry.Hash)
 	}
-	manifest, err := os.ReadFile(filepath.Join(filepath.Dir(entry.Dir), "skill.mod"))
-	if err != nil {
-		return fmt.Errorf("read cached module manifest: %w", err)
+	return nil
+}
+
+func validateIdentity(modulePath, version string) error {
+	if modulePath == "" || version == "" {
+		return errors.New("repository identity and version are required")
 	}
-	if got := HashMod(manifest); got != entry.ModHash {
-		return fmt.Errorf("cached module %s@%s manifest checksum mismatch: got %s, want %s", entry.ModulePath, entry.Version, got, entry.ModHash)
+	if err := repopath.Check(modulePath); err != nil {
+		return fmt.Errorf("invalid repository path: %w", err)
+	}
+	if !semver.IsValid(version) || semver.Canonical(version) != version {
+		return fmt.Errorf("repository version %q is not canonical", version)
+	}
+	return nil
+}
+
+func validateEntryMetadata(entry Entry) error {
+	if err := validateIdentity(entry.ModulePath, entry.Version); err != nil {
+		return err
+	}
+	if entry.Hash == "" || !strings.HasPrefix(entry.Hash, "h1:") {
+		return errors.New("tree hash is required")
+	}
+	if entry.Dir == "" {
+		return errors.New("files directory is required")
 	}
 	return nil
 }
 
 func (cache *Cache) versionDir(modulePath, version string) (string, error) {
-	escapedPath, err := module.EscapePath(modulePath)
+	escapedPath, err := repopath.Escape(modulePath)
 	if err != nil {
-		return "", fmt.Errorf("escape module path: %w", err)
+		return "", fmt.Errorf("escape repository identity: %w", err)
 	}
 	escapedVersion, err := module.EscapeVersion(version)
 	if err != nil {
-		return "", fmt.Errorf("escape module version: %w", err)
+		return "", fmt.Errorf("escape repository version: %w", err)
 	}
 	return filepath.Join(cache.Root, filepath.FromSlash(escapedPath), "@v", escapedVersion), nil
 }

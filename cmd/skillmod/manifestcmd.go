@@ -7,14 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/suhaibinator/skillmod/internal/config"
 	"github.com/suhaibinator/skillmod/internal/engine"
 	"github.com/suhaibinator/skillmod/internal/modfile"
-	"github.com/suhaibinator/skillmod/internal/resolve"
 	"github.com/suhaibinator/skillmod/internal/sumfile"
+	"golang.org/x/mod/module"
 	"golang.org/x/mod/semver"
 )
 
@@ -26,412 +25,242 @@ const (
 	scopeUser
 )
 
+type mapFlags []string
+
+func (values *mapFlags) String() string { return strings.Join(*values, ",") }
+func (values *mapFlags) Set(value string) error {
+	*values = append(*values, value)
+	return nil
+}
+
 func (c *command) get(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("get", flag.ContinueOnError)
 	flags.SetOutput(c.stderr)
 	gitURL := flags.String("git", "", "Git repository URL")
-	registryURL := flags.String("registry", "", "registry base URL")
-	subdir := flags.String("subdir", "", "module subdirectory in a Git repository")
 	local := flags.Bool("local", false, "write the repository-local overlay")
-	user := flags.Bool("user", false, "write the user manifest")
+	user := flags.Bool("user", false, "write the user defaults")
+	var mappings mapFlags
+	flags.Var(&mappings, "map", "mapping in alias=repository/path form (repeatable)")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
 	if flags.NArg() != 1 || (*local && *user) {
-		return errors.New("usage: skillmod get [--git URL|--registry URL] [--local|--user] <module>/<skill>@<version>")
+		return errors.New("usage: skillmod get <repo>@<tag|commit|latest|none> [--git URL] [--map alias=path] [--local|--user]")
 	}
-	selector, query, err := splitSelectorQuery(flags.Arg(0))
+	repoPath, query, err := splitRepoQuery(flags.Arg(0))
 	if err != nil {
 		return err
 	}
-	modulePath, _, err := splitSelector(selector)
-	if err != nil {
-		return err
-	}
-	scope := scopeRepo
-	if *local {
-		scope = scopeLocal
-	} else if *user {
-		scope = scopeUser
-	}
+	scope := selectScope(*local, *user)
 	manifest, path, err := c.loadForEdit(scope)
 	if err != nil {
 		return err
 	}
 	if query == "none" {
-		removeUse(manifest, selector)
-		removeUnreferencedRequirement(manifest, modulePath)
-		if err := modfile.Write(path, manifest); err != nil {
+		var removedAliases []string
+		for _, mapping := range manifest.Maps {
+			if mapping.Repo == repoPath {
+				removedAliases = append(removedAliases, mapping.Alias)
+			}
+		}
+		removeRepo(manifest, repoPath)
+		if scope != scopeUser {
+			for _, alias := range removedAliases {
+				upsertDisable(manifest, alias)
+			}
+		}
+		if err := writeManifest(path, manifest); err != nil {
 			return err
 		}
-		fmt.Fprintf(c.stdout, "removed %s from %s\n", selector, path)
+		fmt.Fprintf(c.stdout, "removed %s and its mappings from %s\n", repoPath, path)
 		return nil
 	}
-
-	existing := findRequire(manifest, modulePath)
-	var manifestSource *modfile.Source
-	switch {
-	case *gitURL != "" && *registryURL != "":
-		return errors.New("--git and --registry are mutually exclusive")
-	case *gitURL != "":
-		manifestSource = &modfile.Source{Kind: modfile.SourceGit, URL: *gitURL, Subdir: *subdir}
-	case *registryURL != "":
-		manifestSource = &modfile.Source{Kind: modfile.SourceRegistry, URL: *registryURL}
-	case existing != nil && existing.Source != nil:
-		manifestSource = existing.Source
-	default:
-		return errors.New("a source is required for a new module (--git or --registry)")
+	existing := findRepo(manifest, repoPath)
+	if *gitURL == "" && existing != nil && existing.Source != nil {
+		*gitURL = existing.Source.URL
+	}
+	if *gitURL == "" {
+		inherited, err := inheritedGitURL(scope, repoPath)
+		if err != nil {
+			return err
+		}
+		*gitURL = inherited
+	}
+	if *gitURL == "" {
+		return errors.New("--git is required for a new repository")
 	}
 	paths, err := config.UserPaths()
 	if err != nil {
 		return err
 	}
-	credentials, err := config.LoadCredentials(paths)
+	loader, err := engine.NewLoader(paths, false)
 	if err != nil {
 		return err
 	}
-	loader, err := engine.NewLoader(paths, credentials, false)
+	source := &modfile.Source{URL: *gitURL}
+	resolved, err := loader.ResolveVersion(ctx, repoPath, query, source)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve %s@%s: %w", repoPath, query, err)
 	}
-	resolved, err := loader.ResolveVersion(ctx, modulePath, query, manifestSource)
-	if err != nil {
-		return fmt.Errorf("resolve %s@%s: %w", modulePath, query, err)
+	upsertRepo(manifest, modfile.Repo{Path: repoPath, Version: resolved.Version, Source: source})
+	for _, raw := range mappings {
+		alias, dir, err := parseMapFlag(raw)
+		if err != nil {
+			return err
+		}
+		upsertMap(manifest, modfile.Map{Repo: repoPath, Dir: dir, Alias: alias})
 	}
-	upsertRequire(manifest, modfile.Require{Path: modulePath, Version: resolved.Version, Source: manifestSource})
-	addUse(manifest, selector)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := modfile.Write(path, manifest); err != nil {
+	if err := writeManifest(path, manifest); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.stdout, "added %s@%s to %s\n", selector, resolved.Version, path)
+	fmt.Fprintf(c.stdout, "added %s@%s to %s\n", repoPath, resolved.Version, path)
 	return nil
 }
 
-func (c *command) pin(args []string) error {
-	flags := flag.NewFlagSet("pin", flag.ContinueOnError)
+func (c *command) mapSkill(args []string) error {
+	flags := flag.NewFlagSet("map", flag.ContinueOnError)
 	flags.SetOutput(c.stderr)
+	remove := flags.String("remove", "", "remove or suppress an alias")
 	local := flags.Bool("local", false, "write the repository-local overlay")
-	user := flags.Bool("user", false, "write the user manifest")
-	remove := flags.Bool("remove", false, "remove an existing pin")
+	user := flags.Bool("user", false, "write the user defaults")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	if flags.NArg() != 1 || (*local && *user) {
-		return errors.New("usage: skillmod pin [--local|--user] [--remove] <module>@<version>")
+	if *local && *user {
+		return errors.New("--local and --user are mutually exclusive")
 	}
-	modulePath, version, err := splitModuleQuery(flags.Arg(0))
-	if err != nil {
-		return err
-	}
-	if !*remove && !semver.IsValid(version) {
-		return fmt.Errorf("pin requires a canonical semantic or pseudo-version; got %q", version)
-	}
-	scope := scopeRepo
-	if *local {
-		scope = scopeLocal
-	} else if *user {
-		scope = scopeUser
-	}
+	scope := selectScope(*local, *user)
 	manifest, path, err := c.loadForEdit(scope)
 	if err != nil {
 		return err
 	}
-	filtered := manifest.Pins[:0]
-	for _, pin := range manifest.Pins {
-		if pin.Path != modulePath {
-			filtered = append(filtered, pin)
+	if *remove != "" {
+		if flags.NArg() != 0 {
+			return errors.New("usage: skillmod map --remove <alias> [--local|--user]")
 		}
+		removeMap(manifest, *remove)
+		if scope != scopeUser {
+			upsertDisable(manifest, *remove)
+		}
+		if err := writeManifest(path, manifest); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.stdout, "removed mapping %s from %s\n", *remove, path)
+		return nil
 	}
-	manifest.Pins = filtered
-	if !*remove {
-		manifest.Pins = append(manifest.Pins, modfile.Pin{Path: modulePath, Version: version})
+	if flags.NArg() != 4 || flags.Arg(2) != "as" {
+		return errors.New("usage: skillmod map <repo> <path> as <alias> [--local|--user]")
 	}
+	item := modfile.Map{Repo: flags.Arg(0), Dir: flags.Arg(1), Alias: flags.Arg(3)}
+	upsertMap(manifest, item)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := modfile.Write(path, manifest); err != nil {
+	if err := writeManifest(path, manifest); err != nil {
 		return err
 	}
-	verb := "pinned"
-	if *remove {
-		verb = "unpinned"
-	}
-	fmt.Fprintf(c.stdout, "%s %s in %s\n", verb, modulePath, path)
-	return nil
-}
-
-func (c *command) disable(args []string) error {
-	flags := flag.NewFlagSet("disable", flag.ContinueOnError)
-	flags.SetOutput(c.stderr)
-	local := flags.Bool("local", false, "write the repository-local overlay (default)")
-	user := flags.Bool("user", false, "write the user manifest instead of the repo-local overlay")
-	enable := flags.Bool("enable", false, "remove a disable directive")
-	if err := parseFlags(flags, args); err != nil {
-		return err
-	}
-	if flags.NArg() != 1 || (*local && *user) {
-		return errors.New("usage: skillmod disable [--local|--user] [--enable] <module>/<skill>")
-	}
-	selector := flags.Arg(0)
-	if _, _, err := splitSelector(selector); err != nil {
-		return err
-	}
-	scope := scopeLocal
-	if *user {
-		scope = scopeUser
-	}
-	manifest, path, err := c.loadForEdit(scope)
-	if err != nil {
-		return err
-	}
-	filtered := manifest.Disables[:0]
-	for _, disabled := range manifest.Disables {
-		if disabled.Target != selector {
-			filtered = append(filtered, disabled)
-		}
-	}
-	manifest.Disables = filtered
-	if !*enable {
-		manifest.Disables = append(manifest.Disables, modfile.Disable{Target: selector})
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	if err := modfile.Write(path, manifest); err != nil {
-		return err
-	}
-	fmt.Fprintf(c.stdout, "updated %s\n", path)
-	return nil
-}
-
-func (c *command) exclude(args []string) error {
-	flags := flag.NewFlagSet("exclude", flag.ContinueOnError)
-	flags.SetOutput(c.stderr)
-	local := flags.Bool("local", false, "write the repository-local overlay")
-	user := flags.Bool("user", false, "write the user manifest")
-	remove := flags.Bool("remove", false, "remove the exclusion")
-	if err := parseFlags(flags, args); err != nil {
-		return err
-	}
-	if flags.NArg() != 1 || (*local && *user) {
-		return errors.New("usage: skillmod exclude [--local|--user] [--remove] <module>@<version>")
-	}
-	modulePath, version, err := splitModuleQuery(flags.Arg(0))
-	if err != nil {
-		return err
-	}
-	if !semver.IsValid(version) {
-		return fmt.Errorf("exclude requires a canonical semantic or pseudo-version; got %q", version)
-	}
-	scope := scopeRepo
-	if *local {
-		scope = scopeLocal
-	} else if *user {
-		scope = scopeUser
-	}
-	manifest, path, err := c.loadForEdit(scope)
-	if err != nil {
-		return err
-	}
-	filtered := manifest.Excludes[:0]
-	for _, excluded := range manifest.Excludes {
-		if excluded.Path != modulePath || excluded.Version != version {
-			filtered = append(filtered, excluded)
-		}
-	}
-	manifest.Excludes = filtered
-	if !*remove {
-		manifest.Excludes = append(manifest.Excludes, modfile.Exclude{Path: modulePath, Version: version})
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	if err := modfile.Write(path, manifest); err != nil {
-		return err
-	}
-	fmt.Fprintf(c.stdout, "updated %s\n", path)
+	fmt.Fprintf(c.stdout, "mapped %s:%s as %s in %s\n", item.Repo, item.Dir, item.Alias, path)
 	return nil
 }
 
 func (c *command) replace(args []string) error {
 	flags := flag.NewFlagSet("replace", flag.ContinueOnError)
 	flags.SetOutput(c.stderr)
-	localScope := flags.Bool("local", false, "write the repository-local overlay")
-	userScope := flags.Bool("user", false, "write the user manifest")
-	remove := flags.Bool("remove", false, "remove the matching replacement")
-	gitURL := flags.String("git", "", "replacement Git repository URL")
-	registryURL := flags.String("registry", "", "replacement registry base URL")
-	subdir := flags.String("subdir", "", "replacement module subdirectory in a Git repository")
+	remove := flags.Bool("remove", false, "remove the replacement")
+	local := flags.Bool("local", false, "write the repository-local overlay")
+	user := flags.Bool("user", false, "write the user defaults")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
-	if *localScope && *userScope {
+	if *local && *user {
 		return errors.New("--local and --user are mutually exclusive")
 	}
-	if *gitURL != "" && *registryURL != "" {
-		return errors.New("--git and --registry are mutually exclusive")
-	}
-	if *subdir != "" && *gitURL == "" {
-		return errors.New("--subdir requires --git")
-	}
-
-	positionals := flags.Args()
-	if *remove {
-		if len(positionals) != 1 || *gitURL != "" || *registryURL != "" || *subdir != "" {
-			return errors.New("usage: skillmod replace [--local|--user] --remove <module>[@<version>]")
-		}
-	} else if len(positionals) < 2 {
-		return errors.New("usage: skillmod replace [--local|--user] <module>[@<version>] [=>] local <directory> | <module>[@<version>] [--git URL|--registry URL]")
-	}
-
-	oldPath, oldVersion, err := splitOptionalModuleVersion(positionals[0])
-	if err != nil {
-		return err
-	}
-	if err := checkOptionalVersion(oldPath, oldVersion); err != nil {
-		return fmt.Errorf("replacement source: %w", err)
-	}
-
-	scope := scopeRepo
-	if *localScope {
-		scope = scopeLocal
-	} else if *userScope {
-		scope = scopeUser
-	}
+	scope := selectScope(*local, *user)
 	manifest, path, err := c.loadForEdit(scope)
 	if err != nil {
 		return err
 	}
-
-	filtered := manifest.Replaces[:0]
-	found := false
-	for _, existing := range manifest.Replaces {
-		if existing.OldPath == oldPath && existing.OldVersion == oldVersion {
-			found = true
-			continue
+	if *remove {
+		if flags.NArg() != 1 {
+			return errors.New("usage: skillmod replace --remove <repo> [--local|--user]")
 		}
-		filtered = append(filtered, existing)
-	}
-	manifest.Replaces = filtered
-	if *remove && !found {
-		fmt.Fprintf(c.stdout, "no replacement for %s in %s\n", moduleVersionLabel(oldPath, oldVersion), path)
-		return nil
-	}
-	if !*remove {
-		right, err := replacementRight(positionals[1:])
-		if err != nil {
-			return err
+		removeReplace(manifest, flags.Arg(0))
+	} else {
+		if flags.NArg() != 4 || flags.Arg(1) != "=>" || flags.Arg(2) != "local" {
+			return errors.New("usage: skillmod replace <repo> => local <directory> [--local|--user]")
 		}
-		replacement := modfile.Replace{
-			OldPath: oldPath, OldVersion: oldVersion,
-			Pos: modfile.Position{File: path},
-		}
-		if right.localPath != "" {
-			if *gitURL != "" || *registryURL != "" {
-				return errors.New("a local replacement cannot use --git or --registry")
-			}
-			replacement.LocalPath = right.localPath
-		} else {
-			if *gitURL == "" && *registryURL == "" {
-				return errors.New("a remote replacement requires --git or --registry")
-			}
-			replacement.NewPath = right.modulePath
-			replacement.NewVersion = right.version
-			if err := checkOptionalVersion(right.modulePath, right.version); err != nil {
-				return fmt.Errorf("replacement target: %w", err)
-			}
-			if *gitURL != "" {
-				replacement.Source = &modfile.Source{Kind: modfile.SourceGit, URL: *gitURL, Subdir: *subdir}
-			} else {
-				replacement.Source = &modfile.Source{Kind: modfile.SourceRegistry, URL: *registryURL}
-			}
-		}
-		manifest.Replaces = append(manifest.Replaces, replacement)
+		upsertReplace(manifest, modfile.Replace{Repo: flags.Arg(0), LocalPath: flags.Arg(3)})
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := modfile.Write(path, manifest); err != nil {
+	if err := writeManifest(path, manifest); err != nil {
 		return err
 	}
-	if *remove {
-		fmt.Fprintf(c.stdout, "removed replacement for %s from %s\n", moduleVersionLabel(oldPath, oldVersion), path)
+	fmt.Fprintf(c.stdout, "updated replacement in %s\n", path)
+	return nil
+}
+
+func (c *command) update(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("update", flag.ContinueOnError)
+	flags.SetOutput(c.stderr)
+	dryRun := flags.Bool("dry-run", false, "show changes without writing")
+	if err := parseFlags(flags, args); err != nil {
+		return err
+	}
+	manifest, path, err := c.loadForEdit(scopeRepo)
+	if err != nil {
+		return err
+	}
+	targets := make(map[string]bool)
+	for _, value := range flags.Args() {
+		targets[value] = true
+	}
+	paths, err := config.UserPaths()
+	if err != nil {
+		return err
+	}
+	loader, err := engine.NewLoader(paths, false)
+	if err != nil {
+		return err
+	}
+	updated := manifest.Clone()
+	changes := 0
+	for i, repo := range updated.Repos {
+		if len(targets) > 0 && !targets[repo.Path] {
+			continue
+		}
+		versions, err := loader.Versions(ctx, repo.Path, repo.Source)
+		if err != nil {
+			return fmt.Errorf("list %s versions: %w", repo.Path, err)
+		}
+		major := semver.Major(repo.Version)
+		pseudo := module.IsPseudoVersion(repo.Version)
+		for _, candidate := range versions {
+			if semver.Prerelease(candidate.Version) != "" || !pseudo && semver.Major(candidate.Version) != major || semver.Compare(candidate.Version, repo.Version) <= 0 {
+				continue
+			}
+			updated.Repos[i].Version = candidate.Version
+			fmt.Fprintf(c.stdout, "%s: %s -> %s\n", repo.Path, repo.Version, candidate.Version)
+			changes++
+			break
+		}
+	}
+	for target := range targets {
+		if findRepo(manifest, target) == nil {
+			return fmt.Errorf("repository %s is not declared in %s", target, path)
+		}
+	}
+	if changes == 0 || *dryRun {
 		return nil
 	}
-	fmt.Fprintf(c.stdout, "replaced %s in %s\n", moduleVersionLabel(oldPath, oldVersion), path)
-	return nil
+	return writeManifest(path, updated)
 }
 
-type replacementTarget struct {
-	localPath  string
-	modulePath string
-	version    string
-}
-
-func replacementRight(args []string) (replacementTarget, error) {
-	if len(args) > 0 && args[0] == "=>" {
-		args = args[1:]
-	}
-	if len(args) == 0 {
-		return replacementTarget{}, errors.New("replacement is missing a target")
-	}
-	if args[0] == "local" {
-		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
-			return replacementTarget{}, errors.New("local replacement expects exactly one directory")
-		}
-		return replacementTarget{localPath: args[1]}, nil
-	}
-	if len(args) > 2 {
-		return replacementTarget{}, errors.New("remote replacement expects <module>[@<version>]")
-	}
-	modulePath, version, err := splitOptionalModuleVersion(args[0])
-	if err != nil {
-		return replacementTarget{}, err
-	}
-	if len(args) == 2 {
-		if version != "" {
-			return replacementTarget{}, errors.New("replacement target version was provided twice")
-		}
-		version = args[1]
-	}
-	return replacementTarget{modulePath: modulePath, version: version}, nil
-}
-
-func splitOptionalModuleVersion(value string) (modulePath, version string, err error) {
-	at := strings.LastIndex(value, "@")
-	if at < 0 {
-		if strings.TrimSpace(value) == "" {
-			return "", "", errors.New("module path cannot be empty")
-		}
-		return value, "", nil
-	}
-	if at == 0 || at == len(value)-1 {
-		return "", "", fmt.Errorf("invalid module version %q", value)
-	}
-	return value[:at], value[at+1:], nil
-}
-
-func checkOptionalVersion(modulePath, version string) error {
-	if strings.TrimSpace(modulePath) == "" {
-		return errors.New("module path cannot be empty")
-	}
-	if version != "" && (!semver.IsValid(version) || semver.Canonical(version) != version) {
-		return fmt.Errorf("version for %s must be canonical; got %q", modulePath, version)
-	}
-	return nil
-}
-
-func moduleVersionLabel(modulePath, version string) string {
-	if version == "" {
-		return modulePath
-	}
-	return modulePath + "@" + version
-}
-
-func (c *command) tidy(ctx context.Context, args []string) error {
+func (c *command) tidy(_ context.Context, args []string) error {
 	flags := flag.NewFlagSet("tidy", flag.ContinueOnError)
 	flags.SetOutput(c.stderr)
 	if err := parseFlags(flags, args); err != nil {
@@ -444,365 +273,277 @@ func (c *command) tidy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(root, "skill.mod")
-	manifest, err := modfile.Read(path)
-	if err != nil {
-		return err
-	}
 	paths, err := config.UserPaths()
 	if err != nil {
 		return err
 	}
-	credentials, err := config.LoadCredentials(paths)
+	layers, err := engine.LoadLayers(root, paths)
 	if err != nil {
 		return err
 	}
-	loader, err := engine.NewLoader(paths, credentials, false)
+	manifest := layers.Repo.Clone()
+	path := layers.RepoPath
+	sumPath := layers.RepoSumPath
+	sums, err := sumfile.Read(sumPath)
 	if err != nil {
 		return err
-	}
-	sumPath := filepath.Join(root, "skill.sum")
-	repoSum, err := sumfile.Read(sumPath)
-	if err != nil {
-		return err
-	}
-	var maybeUnused []modfile.Require
-	for _, requirement := range manifest.Requires {
-		if !moduleReferenced(manifest, requirement.Path) {
-			maybeUnused = append(maybeUnused, requirement)
-		}
-	}
-	trimmed := manifest.Clone()
-	for _, requirement := range maybeUnused {
-		removeRequirementByPath(trimmed, requirement.Path)
-	}
-	resolutionLoader := loader.ForResolution([]*sumfile.File{repoSum}, false)
-	result, err := resolve.Resolve(ctx, trimmed, resolutionLoader)
-	if err != nil {
-		return fmt.Errorf("resolve trimmed module graph: %w", err)
-	}
-	manifest = trimmed
-	requirementsRemoved := len(maybeUnused)
-	for _, requirement := range maybeUnused {
-		selected, present := resolvedModule(result, requirement.Path)
-		if !present {
-			continue
-		}
-		sourceUnchanged := selected.Replacement != nil ||
-			requirement.Source != nil && selected.Source != nil && requirement.Source.Equal(*selected.Source)
-		if semver.Compare(selected.Version, requirement.Version) >= 0 && sourceUnchanged {
-			continue
-		}
-		upsertRequire(manifest, requirement)
-		resolutionLoader = loader.ForResolution([]*sumfile.File{repoSum}, false)
-		result, err = resolve.Resolve(ctx, manifest, resolutionLoader)
-		if err != nil {
-			return fmt.Errorf("resolve graph with retained minimum %s@%s: %w", requirement.Path, requirement.Version, err)
-		}
-		requirementsRemoved--
-	}
-	reachable := make(map[string]struct{}, len(result.BuildList)-1)
-	for _, selected := range result.BuildList {
-		if selected.Root || selected.LocalPath != "" {
-			continue
-		}
-		if _, ok := resolutionLoader.Entry(selected.Path, selected.Version); !ok {
-			return fmt.Errorf("module %s@%s was resolved without a cache entry", selected.Path, selected.Version)
-		}
-	}
-	for _, entry := range resolutionLoader.Entries() {
-		reachable[moduleSumKey(entry.ModulePath, entry.Version)] = struct{}{}
 	}
 
-	prunedSum := sumfile.New()
-	sumsRemoved := 0
-	for _, entry := range repoSum.Entries() {
-		if _, keep := reachable[moduleSumKey(entry.Module, entry.Version)]; !keep {
-			sumsRemoved++
-			continue
-		}
-		if err := prunedSum.Add(entry); err != nil {
-			return err
+	// A committed repository may be selected by a user or local mapping even
+	// when the committed file has no mapping of its own. Conversely, a local
+	// disable must not make tidy leave the committed file internally broken.
+	// Preserve both committed references and the merged effective references.
+	used := make(map[string]bool)
+	for _, mapping := range manifest.Maps {
+		used[mapping.Repo] = true
+	}
+	for _, mapping := range layers.Effective.Maps {
+		used[mapping.Repo] = true
+	}
+	repos := manifest.Repos[:0]
+	for _, repo := range manifest.Repos {
+		if used[repo.Path] {
+			repos = append(repos, repo)
 		}
 	}
-	// Tidy resolves the retained graph and may download an artifact that was not
-	// present in skill.sum yet. Persist every manifest accepted by the checksum
-	// gate (including an MVS version later superseded), otherwise the next
-	// frozen command cannot authenticate the same resolution.
-	for _, entry := range resolutionLoader.Entries() {
-		for _, checksum := range []sumfile.Entry{
-			{Module: entry.ModulePath, Version: entry.Version, Kind: sumfile.Tree, Hash: entry.Hash},
-			{Module: entry.ModulePath, Version: entry.Version, Kind: sumfile.Manifest, Hash: entry.ModHash},
-		} {
-			if err := prunedSum.Add(checksum); err != nil {
+	manifest.Repos = repos
+	replacements := manifest.Replaces[:0]
+	for _, replacement := range manifest.Replaces {
+		if used[replacement.Repo] {
+			replacements = append(replacements, replacement)
+		}
+	}
+	manifest.Replaces = replacements
+
+	versions := make(map[string]string, len(manifest.Repos))
+	for _, repo := range manifest.Repos {
+		versions[repo.Path] = repo.Version
+	}
+	kept := sumfile.New()
+	for _, entry := range sums.Entries() {
+		if versions[entry.Module] == entry.Version {
+			if err := kept.Add(entry); err != nil {
 				return err
 			}
 		}
 	}
-	if err := modfile.Write(path, manifest); err != nil {
+	if err := modfile.Validate(manifest); err != nil {
 		return err
 	}
-	if _, statErr := os.Stat(sumPath); statErr == nil || errors.Is(statErr, os.ErrNotExist) && len(prunedSum.Entries()) > 0 {
-		if err := prunedSum.Write(sumPath); err != nil {
-			return err
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
+	// Both outputs are fully parsed and validated before the first mutation.
+	// Write the manifest first: if the individually atomic sum write fails, the
+	// old sum is a safe superset for the now-smaller committed manifest.
+	if err := writeManifest(path, manifest); err != nil {
+		return err
 	}
-	fmt.Fprintf(c.stdout, "tidied %s (%d unused requirements, %d obsolete sums removed)\n", path, requirementsRemoved, sumsRemoved)
-	return nil
+	return kept.Write(sumPath)
 }
 
-func moduleSumKey(modulePath, version string) string {
-	return modulePath + "\x00" + version
-}
-
-func removeRequirementByPath(manifest *modfile.File, modulePath string) {
-	filtered := manifest.Requires[:0]
-	for _, requirement := range manifest.Requires {
-		if requirement.Path != modulePath {
-			filtered = append(filtered, requirement)
-		}
+func selectScope(local, user bool) editScope {
+	if local {
+		return scopeLocal
 	}
-	manifest.Requires = filtered
-}
-
-func resolvedModule(result *resolve.Result, modulePath string) (resolve.Module, bool) {
-	for _, selected := range result.BuildList {
-		if selected.Path == modulePath {
-			return selected, true
-		}
+	if user {
+		return scopeUser
 	}
-	return resolve.Module{}, false
-}
-
-func (c *command) update(ctx context.Context, args []string) error {
-	flags := flag.NewFlagSet("update", flag.ContinueOnError)
-	flags.SetOutput(c.stderr)
-	dryRun := flags.Bool("dry-run", false, "show available updates without writing")
-	if err := parseFlags(flags, args); err != nil {
-		return err
-	}
-	root, err := findModuleRoot("")
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(root, "skill.mod")
-	manifest, err := modfile.Read(path)
-	if err != nil {
-		return err
-	}
-	targets := make(map[string]struct{})
-	for _, raw := range flags.Args() {
-		modulePath := raw
-		if findRequire(manifest, raw) == nil {
-			candidate, _, splitErr := splitSelector(raw)
-			if splitErr != nil {
-				return fmt.Errorf("%s is not a direct requirement or selected skill", raw)
-			}
-			modulePath = candidate
-		}
-		targets[modulePath] = struct{}{}
-	}
-	pinned := make(map[string]struct{}, len(manifest.Pins))
-	for _, pin := range manifest.Pins {
-		pinned[pin.Path] = struct{}{}
-	}
-	paths, err := config.UserPaths()
-	if err != nil {
-		return err
-	}
-	credentials, err := config.LoadCredentials(paths)
-	if err != nil {
-		return err
-	}
-	loader, err := engine.NewLoader(paths, credentials, false)
-	if err != nil {
-		return err
-	}
-	changed := 0
-	for i := range manifest.Requires {
-		requirement := &manifest.Requires[i]
-		if len(targets) > 0 {
-			if _, selected := targets[requirement.Path]; !selected {
-				continue
-			}
-		}
-		if _, skip := pinned[requirement.Path]; skip {
-			fmt.Fprintf(c.stdout, "%s %s (pinned)\n", requirement.Path, requirement.Version)
-			continue
-		}
-		if requirement.Source == nil {
-			return fmt.Errorf("requirement %s has no source", requirement.Path)
-		}
-		latest, err := loader.ResolveVersion(ctx, requirement.Path, "upgrade", requirement.Source)
-		if err != nil {
-			return fmt.Errorf("check %s: %w", requirement.Path, err)
-		}
-		if semver.Compare(latest.Version, requirement.Version) <= 0 {
-			fmt.Fprintf(c.stdout, "%s %s (current)\n", requirement.Path, requirement.Version)
-			continue
-		}
-		fmt.Fprintf(c.stdout, "%s %s => %s\n", requirement.Path, requirement.Version, latest.Version)
-		changed++
-		if !*dryRun {
-			requirement.Version = latest.Version
-		}
-	}
-	if len(targets) > 0 {
-		for target := range targets {
-			found := false
-			for _, requirement := range manifest.Requires {
-				if requirement.Path == target {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return fmt.Errorf("module %s is not a direct requirement", target)
-			}
-		}
-	}
-	if changed > 0 && !*dryRun {
-		if err := modfile.Write(path, manifest); err != nil {
-			return err
-		}
-	}
-	return nil
+	return scopeRepo
 }
 
 func (c *command) loadForEdit(scope editScope) (*modfile.File, string, error) {
-	paths, err := config.UserPaths()
-	if err != nil {
-		return nil, "", err
-	}
 	if scope == scopeUser {
+		paths, err := config.UserPaths()
+		if err != nil {
+			return nil, "", err
+		}
 		path := paths.UserMod()
-		manifest, err := readOverlayOrNew(path)
-		return manifest, path, err
+		file, err := readOverlayOrNew(path)
+		return file, path, err
 	}
 	root, err := findModuleRoot("")
 	if err != nil {
 		return nil, "", err
 	}
-	if scope == scopeLocal {
+	switch scope {
+	case scopeRepo:
+		path := filepath.Join(root, "skill.mod")
+		file, err := modfile.Read(path)
+		return file, path, err
+	case scopeLocal:
 		path := filepath.Join(root, "skill.local.mod")
-		manifest, err := readOverlayOrNew(path)
-		return manifest, path, err
+		file, err := readOverlayOrNew(path)
+		return file, path, err
+	default:
+		return nil, "", errors.New("invalid edit scope")
 	}
-	path := filepath.Join(root, "skill.mod")
-	manifest, err := modfile.Read(path)
-	return manifest, path, err
+}
+
+// inheritedGitURL reuses a source already known to the surrounding project.
+// Local edits inherit the base view; user edits may use committed policy as a
+// seed. This is a convenience only: user-scoped commands remain usable outside
+// a project, where there is no committed source to inherit.
+func inheritedGitURL(scope editScope, repoPath string) (string, error) {
+	if scope == scopeRepo {
+		return "", nil
+	}
+	root, err := findModuleRoot("")
+	if err != nil {
+		if scope == scopeUser {
+			return "", nil
+		}
+		return "", err
+	}
+	paths, err := config.UserPaths()
+	if err != nil {
+		return "", err
+	}
+	var file *modfile.File
+	if scope == scopeLocal {
+		layers, err := engine.LoadLayers(root, paths)
+		if err != nil {
+			return "", err
+		}
+		file = layers.Base
+	} else {
+		layers, err := engine.LoadLayersWithOptions(root, paths, engine.LoadLayerOptions{RepoOnly: true})
+		if err != nil {
+			// Inheriting a project source must not make an otherwise independent
+			// user-scoped edit depend on project health.
+			return "", nil
+		}
+		file = layers.Repo
+	}
+	repo := findRepo(file, repoPath)
+	if repo == nil || repo.Source == nil {
+		return "", nil
+	}
+	return repo.Source.URL, nil
 }
 
 func readOverlayOrNew(path string) (*modfile.File, error) {
-	manifest, err := modfile.ReadOverlay(path)
+	file, err := modfile.ReadOverlay(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return &modfile.File{Path: path, Overlay: true}, nil
 	}
-	return manifest, err
+	return file, err
 }
 
-func splitSelectorQuery(value string) (selector, query string, err error) {
-	at := strings.LastIndex(value, "@")
-	if at < 0 {
-		return value, "latest", nil
+func writeManifest(path string, file *modfile.File) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
-	if at == 0 || at == len(value)-1 {
-		return "", "", fmt.Errorf("invalid selector query %q", value)
-	}
-	return value[:at], strings.TrimPrefix(value[at+1:], "@"), nil
+	return modfile.Write(path, file)
 }
 
-func splitModuleQuery(value string) (modulePath, query string, err error) {
-	at := strings.LastIndex(value, "@")
+func splitRepoQuery(value string) (string, string, error) {
+	at := strings.Index(value, "@")
 	if at <= 0 || at == len(value)-1 {
-		return "", "", fmt.Errorf("expected <module>@<version>; got %q", value)
+		return "", "", fmt.Errorf("expected <repo>@<tag|commit|latest>; got %q", value)
 	}
 	return value[:at], value[at+1:], nil
 }
 
-func splitSelector(selector string) (modulePath, skillName string, err error) {
-	slash := strings.LastIndex(strings.TrimSuffix(selector, "/"), "/")
-	if slash <= 0 || slash == len(selector)-1 {
-		return "", "", fmt.Errorf("expected <module>/<skill>; got %q", selector)
+func parseMapFlag(value string) (alias, dir string, err error) {
+	alias, dir, ok := strings.Cut(value, "=")
+	if !ok || alias == "" || dir == "" {
+		return "", "", fmt.Errorf("invalid --map %q; want alias=repository/path", value)
 	}
-	return selector[:slash], selector[slash+1:], nil
+	return alias, dir, nil
 }
 
-func findRequire(manifest *modfile.File, modulePath string) *modfile.Require {
-	for i := range manifest.Requires {
-		if manifest.Requires[i].Path == modulePath {
-			return &manifest.Requires[i]
+func findRepo(file *modfile.File, path string) *modfile.Repo {
+	for i := range file.Repos {
+		if file.Repos[i].Path == path {
+			return &file.Repos[i]
 		}
 	}
 	return nil
 }
 
-func upsertRequire(manifest *modfile.File, requirement modfile.Require) {
-	for i := range manifest.Requires {
-		if manifest.Requires[i].Path == requirement.Path {
-			manifest.Requires[i] = requirement
+func upsertRepo(file *modfile.File, repo modfile.Repo) {
+	for i := range file.Repos {
+		if file.Repos[i].Path == repo.Path {
+			file.Repos[i] = repo
 			return
 		}
 	}
-	manifest.Requires = append(manifest.Requires, requirement)
+	file.Repos = append(file.Repos, repo)
 }
 
-func addUse(manifest *modfile.File, selector string) {
-	for _, use := range manifest.Uses {
-		if use.Target == selector {
+func removeRepo(file *modfile.File, path string) {
+	repos := file.Repos[:0]
+	for _, repo := range file.Repos {
+		if repo.Path != path {
+			repos = append(repos, repo)
+		}
+	}
+	file.Repos = repos
+	maps := file.Maps[:0]
+	for _, mapping := range file.Maps {
+		if mapping.Repo != path {
+			maps = append(maps, mapping)
+		}
+	}
+	file.Maps = maps
+	removeReplace(file, path)
+}
+
+func upsertMap(file *modfile.File, mapping modfile.Map) {
+	removeDisable(file, mapping.Alias)
+	for i := range file.Maps {
+		if file.Maps[i].Alias == mapping.Alias {
+			file.Maps[i] = mapping
 			return
 		}
 	}
-	manifest.Uses = append(manifest.Uses, modfile.Use{Target: selector})
+	file.Maps = append(file.Maps, mapping)
 }
 
-func removeUse(manifest *modfile.File, selector string) {
-	filtered := manifest.Uses[:0]
-	for _, use := range manifest.Uses {
-		if use.Target != selector {
-			filtered = append(filtered, use)
+func removeMap(file *modfile.File, alias string) {
+	maps := file.Maps[:0]
+	for _, mapping := range file.Maps {
+		if mapping.Alias != alias {
+			maps = append(maps, mapping)
 		}
 	}
-	manifest.Uses = filtered
+	file.Maps = maps
+	removeDisable(file, alias)
 }
 
-func removeUnreferencedRequirement(manifest *modfile.File, modulePath string) {
-	if moduleReferenced(manifest, modulePath) {
-		return
-	}
-	filtered := manifest.Requires[:0]
-	for _, requirement := range manifest.Requires {
-		if requirement.Path != modulePath {
-			filtered = append(filtered, requirement)
+func upsertDisable(file *modfile.File, alias string) {
+	for _, item := range file.Disables {
+		if item.Alias == alias {
+			return
 		}
 	}
-	manifest.Requires = filtered
+	file.Disables = append(file.Disables, modfile.Disable{Alias: alias})
 }
 
-func moduleReferenced(manifest *modfile.File, modulePath string) bool {
-	prefix := modulePath + "/"
-	for _, use := range manifest.Uses {
-		if strings.HasPrefix(use.Target, prefix) {
-			return true
+func removeDisable(file *modfile.File, alias string) {
+	items := file.Disables[:0]
+	for _, item := range file.Disables {
+		if item.Alias != alias {
+			items = append(items, item)
 		}
 	}
-	for _, dependency := range manifest.Depends {
-		if strings.HasPrefix(dependency.Target, prefix) {
-			return true
-		}
-	}
-	for _, pin := range manifest.Pins {
-		if pin.Path == modulePath {
-			return true
-		}
-	}
-	return false
+	file.Disables = items
 }
 
-func sortedRequirements(manifest *modfile.File) []modfile.Require {
-	out := append([]modfile.Require(nil), manifest.Requires...)
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out
+func upsertReplace(file *modfile.File, replacement modfile.Replace) {
+	for i := range file.Replaces {
+		if file.Replaces[i].Repo == replacement.Repo {
+			file.Replaces[i] = replacement
+			return
+		}
+	}
+	file.Replaces = append(file.Replaces, replacement)
+}
+
+func removeReplace(file *modfile.File, repo string) {
+	items := file.Replaces[:0]
+	for _, item := range file.Replaces {
+		if item.Repo != repo {
+			items = append(items, item)
+		}
+	}
+	file.Replaces = items
 }

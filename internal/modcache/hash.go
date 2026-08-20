@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/suhaibinator/skillmod/internal/repopath"
 	"golang.org/x/mod/module"
 )
 
@@ -25,17 +26,6 @@ type hashRecord struct {
 	executable bool
 	digest     [sha256.Size]byte
 	size       int64
-}
-
-// HashMod returns a stable h1 hash after normalizing line endings and ensuring
-// the canonical trailing newline used by skill.mod formatters.
-func HashMod(data []byte) string {
-	normalized := bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-	normalized = bytes.ReplaceAll(normalized, []byte("\r"), []byte("\n"))
-	normalized = bytes.TrimRight(normalized, "\n")
-	normalized = append(normalized, '\n')
-	digest := sha256.Sum256(normalized)
-	return "h1:" + base64.StdEncoding.EncodeToString(digest[:])
 }
 
 // HashArchive validates an archive's root and entries, then hashes normalized
@@ -115,22 +105,22 @@ func hashRecords(records []hashRecord) string {
 func inspectArchive(modulePath, version string, archive []byte, limits Limits, consume func(string, fs.FileMode, []byte) error) ([]hashRecord, error) {
 	limits = limits.withDefaults()
 	if int64(len(archive)) > limits.MaxCompressed {
-		return nil, fmt.Errorf("module archive exceeds %d-byte compressed limit", limits.MaxCompressed)
+		return nil, fmt.Errorf("repository archive exceeds %d-byte compressed limit", limits.MaxCompressed)
 	}
 	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 	if err != nil {
-		return nil, fmt.Errorf("open module archive: %w", err)
+		return nil, fmt.Errorf("open repository archive: %w", err)
 	}
 	if len(reader.File) > limits.MaxFiles {
-		return nil, fmt.Errorf("module archive contains %d entries (limit %d)", len(reader.File), limits.MaxFiles)
+		return nil, fmt.Errorf("repository archive contains %d entries (limit %d)", len(reader.File), limits.MaxFiles)
 	}
-	escapedPath, err := module.EscapePath(modulePath)
+	escapedPath, err := repopath.Escape(modulePath)
 	if err != nil {
-		return nil, fmt.Errorf("escape module path: %w", err)
+		return nil, fmt.Errorf("escape repository identity: %w", err)
 	}
 	escapedVersion, err := module.EscapeVersion(version)
 	if err != nil {
-		return nil, fmt.Errorf("escape module version: %w", err)
+		return nil, fmt.Errorf("escape repository version: %w", err)
 	}
 	prefix := escapedPath + "@" + escapedVersion + "/"
 	records := make([]hashRecord, 0, len(reader.File))
@@ -214,7 +204,7 @@ func inspectArchive(modulePath, version string, archive []byte, limits Limits, c
 		}
 		extracted += int64(len(data))
 		if extracted > limits.MaxExtracted {
-			return nil, fmt.Errorf("module archive exceeds %d-byte extraction limit", limits.MaxExtracted)
+			return nil, fmt.Errorf("repository archive exceeds %d-byte extraction limit", limits.MaxExtracted)
 		}
 		digest := sha256.Sum256(data)
 		normalizedMode := fs.FileMode(0o644)

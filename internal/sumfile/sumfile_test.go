@@ -12,9 +12,8 @@ func TestRoundTripCanonical(t *testing.T) {
 	path := filepath.Join(dir, "skill.sum")
 	f := New()
 	for _, entry := range []Entry{
-		{Module: "z.example/mod", Version: "v1.0.0", Kind: Tree, Hash: "h1:tree"},
-		{Module: "a.example/mod", Version: "v1.2.0", Kind: Manifest, Hash: "h1:mod"},
-		{Module: "a.example/mod", Version: "v1.2.0", Kind: Tree, Hash: "h1:tree"},
+		{Module: "z.example/mod", Version: "v1.0.0", Hash: "h1:z-tree"},
+		{Module: "a.example/mod", Version: "v1.2.0", Hash: "h1:a-tree"},
 	} {
 		if err := f.Add(entry); err != nil {
 			t.Fatal(err)
@@ -27,9 +26,8 @@ func TestRoundTripCanonical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "a.example/mod v1.2.0 h1:tree\n" +
-		"a.example/mod v1.2.0/skill.mod h1:mod\n" +
-		"z.example/mod v1.0.0 h1:tree\n"
+	want := "a.example/mod v1.2.0 h1:a-tree\n" +
+		"z.example/mod v1.0.0 h1:z-tree\n"
 	if string(data) != want {
 		t.Fatalf("unexpected format:\n%s", data)
 	}

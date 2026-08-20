@@ -32,120 +32,59 @@ func Format(f *File) []byte {
 		fmt.Fprintf(&b, "skillmod %s\n", f.Skillmod)
 		section = true
 	}
-	if f.Source != nil {
-		blank()
-		fmt.Fprintf(&b, "source %s\n", formatSource(*f.Source, false))
-	}
 
-	skills := append([]Skill(nil), f.Skills...)
-	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
-	if len(skills) > 0 {
-		blank()
-		for _, skill := range skills {
-			fmt.Fprintf(&b, "skill %s %s\n", skill.Name, quote(skill.Dir))
+	repositories := cloneRepos(f.Repos)
+	sort.Slice(repositories, func(i, j int) bool {
+		if repositories[i].Path != repositories[j].Path {
+			return repositories[i].Path < repositories[j].Path
 		}
-	}
-
-	requires := cloneRequires(f.Requires)
-	sort.Slice(requires, func(i, j int) bool {
-		if requires[i].Path != requires[j].Path {
-			return requires[i].Path < requires[j].Path
-		}
-		return requires[i].Version < requires[j].Version
+		return repositories[i].Version < repositories[j].Version
 	})
-	if len(requires) > 0 {
+	if len(repositories) > 0 {
 		blank()
-		for _, req := range requires {
-			fmt.Fprintf(&b, "require %s %s", req.Path, req.Version)
-			if req.Source != nil {
-				fmt.Fprintf(&b, " %s", formatSource(*req.Source, true))
+		for _, repo := range repositories {
+			fmt.Fprintf(&b, "repo %s %s", repo.Path, repo.Version)
+			if repo.Source != nil {
+				fmt.Fprintf(&b, " from git %s", quote(repo.Source.URL))
 			}
 			b.WriteByte('\n')
 		}
 	}
 
-	depends := append([]Depend(nil), f.Depends...)
-	sort.Slice(depends, func(i, j int) bool {
-		if depends[i].Skill != depends[j].Skill {
-			return depends[i].Skill < depends[j].Skill
+	mappings := append([]Map(nil), f.Maps...)
+	sort.Slice(mappings, func(i, j int) bool {
+		if mappings[i].Alias != mappings[j].Alias {
+			return mappings[i].Alias < mappings[j].Alias
 		}
-		return depends[i].Target < depends[j].Target
+		if mappings[i].Repo != mappings[j].Repo {
+			return mappings[i].Repo < mappings[j].Repo
+		}
+		return mappings[i].Dir < mappings[j].Dir
 	})
-	if len(depends) > 0 {
+	if len(mappings) > 0 {
 		blank()
-		for _, dep := range depends {
-			fmt.Fprintf(&b, "depends %s %s\n", dep.Skill, dep.Target)
+		for _, mapping := range mappings {
+			fmt.Fprintf(&b, "map %s %s as %s\n", mapping.Repo, quote(mapping.Dir), mapping.Alias)
 		}
 	}
 
-	uses := append([]Use(nil), f.Uses...)
-	sort.Slice(uses, func(i, j int) bool { return uses[i].Target < uses[j].Target })
-	if len(uses) > 0 {
-		blank()
-		for _, use := range uses {
-			fmt.Fprintf(&b, "use %s\n", use.Target)
-		}
-	}
-
-	pins := append([]Pin(nil), f.Pins...)
-	sort.Slice(pins, func(i, j int) bool { return pins[i].Path < pins[j].Path })
-	if len(pins) > 0 {
-		blank()
-		for _, pin := range pins {
-			fmt.Fprintf(&b, "pin %s %s\n", pin.Path, pin.Version)
-		}
-	}
-
-	excludes := append([]Exclude(nil), f.Excludes...)
-	sort.Slice(excludes, func(i, j int) bool {
-		if excludes[i].Path != excludes[j].Path {
-			return excludes[i].Path < excludes[j].Path
-		}
-		return excludes[i].Version < excludes[j].Version
+	replacements := append([]Replace(nil), f.Replaces...)
+	sort.Slice(replacements, func(i, j int) bool {
+		return replacements[i].Repo < replacements[j].Repo
 	})
-	if len(excludes) > 0 {
+	if len(replacements) > 0 {
 		blank()
-		for _, exclude := range excludes {
-			fmt.Fprintf(&b, "exclude %s %s\n", exclude.Path, exclude.Version)
-		}
-	}
-
-	replaces := cloneReplaces(f.Replaces)
-	sort.Slice(replaces, func(i, j int) bool {
-		if replaces[i].OldPath != replaces[j].OldPath {
-			return replaces[i].OldPath < replaces[j].OldPath
-		}
-		return replaces[i].OldVersion < replaces[j].OldVersion
-	})
-	if len(replaces) > 0 {
-		blank()
-		for _, replace := range replaces {
-			fmt.Fprintf(&b, "replace %s", replace.OldPath)
-			if replace.OldVersion != "" {
-				fmt.Fprintf(&b, " %s", replace.OldVersion)
-			}
-			b.WriteString(" => ")
-			if replace.IsLocal() {
-				fmt.Fprintf(&b, "local %s", quote(replace.LocalPath))
-			} else {
-				b.WriteString(replace.NewPath)
-				if replace.NewVersion != "" {
-					fmt.Fprintf(&b, " %s", replace.NewVersion)
-				}
-				if replace.Source != nil {
-					fmt.Fprintf(&b, " %s", formatSource(*replace.Source, true))
-				}
-			}
-			b.WriteByte('\n')
+		for _, replacement := range replacements {
+			fmt.Fprintf(&b, "replace %s => local %s\n", replacement.Repo, quote(replacement.LocalPath))
 		}
 	}
 
 	disables := append([]Disable(nil), f.Disables...)
-	sort.Slice(disables, func(i, j int) bool { return disables[i].Target < disables[j].Target })
+	sort.Slice(disables, func(i, j int) bool { return disables[i].Alias < disables[j].Alias })
 	if len(disables) > 0 {
 		blank()
 		for _, disable := range disables {
-			fmt.Fprintf(&b, "disable %s\n", disable.Target)
+			fmt.Fprintf(&b, "disable %s\n", disable.Alias)
 		}
 	}
 	return b.Bytes()
@@ -202,21 +141,6 @@ func dirOf(name string) string {
 		return name[:i]
 	}
 	return "."
-}
-
-func formatSource(source Source, from bool) string {
-	var b strings.Builder
-	if from {
-		b.WriteString("from ")
-	}
-	b.WriteString(string(source.Kind))
-	b.WriteByte(' ')
-	b.WriteString(quote(source.URL))
-	if source.Subdir != "" {
-		b.WriteString(" subdir ")
-		b.WriteString(quote(cleanSubdir(source.Subdir)))
-	}
-	return b.String()
 }
 
 func quote(value string) string { return strconv.Quote(value) }

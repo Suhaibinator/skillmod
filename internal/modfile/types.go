@@ -1,11 +1,7 @@
 // Package modfile parses and formats skill.mod files.
 package modfile
 
-import (
-	"fmt"
-	"path"
-	"strings"
-)
+import "fmt"
 
 // Position identifies the start of a directive in a manifest.
 type Position struct {
@@ -27,128 +23,62 @@ func (p Position) String() string {
 	return fmt.Sprintf("%s:%d:%d", p.File, p.Line, p.Column)
 }
 
-// SourceKind is a module transport understood by skillmod.
-type SourceKind string
-
-const (
-	SourceGit      SourceKind = "git"
-	SourceRegistry SourceKind = "registry"
-)
-
-// Source locates a module. Subdir addresses a module below the source root.
+// Source locates a Git repository.
+//
+// The source kind is intentionally not represented: Git is the only transport
+// understood by skillmod manifests.
 type Source struct {
-	Kind   SourceKind
-	URL    string
-	Subdir string
-}
-
-// Equal reports whether two source locators are identical after harmless path
-// normalization. URLs themselves are deliberately not rewritten.
-func (s Source) Equal(other Source) bool {
-	return s.Kind == other.Kind && s.URL == other.URL && cleanSubdir(s.Subdir) == cleanSubdir(other.Subdir)
+	URL string
 }
 
 // Key returns a stable representation suitable for consistency checks.
-func (s Source) Key() string {
-	return string(s.Kind) + "\x00" + s.URL + "\x00" + cleanSubdir(s.Subdir)
-}
+func (s Source) Key() string { return s.URL }
 
-func cleanSubdir(dir string) string {
-	dir = path.Clean(strings.ReplaceAll(dir, "\\", "/"))
-	if dir == "." {
-		return ""
-	}
-	return strings.TrimPrefix(dir, "./")
-}
-
-// File is the parsed form of a skill.mod or overlay file. Overlay files may
-// contain requirements, uses, pins, exclusions, replacements, and disables,
-// but may not declare or export a module.
+// File is the parsed form of a skill.mod or overlay file. Regular files must
+// declare a module and language version. Overlays contain only repository,
+// mapping, replacement, and disable directives.
 type File struct {
 	Path     string
 	Overlay  bool
 	Module   string
 	Skillmod string
-	Source   *Source
 
 	ModulePos   Position
 	SkillmodPos Position
-	SourcePos   Position
 
-	Skills   []Skill
-	Requires []Require
-	Depends  []Depend
-	Uses     []Use
-	Pins     []Pin
-	Excludes []Exclude
+	Repos    []Repo
+	Maps     []Map
 	Replaces []Replace
 	Disables []Disable
 }
 
-// Skill exports the directory Dir under Name.
-type Skill struct {
-	Name string
-	Dir  string
-	Pos  Position
-}
-
-// Require declares a minimum version for Path. Source may be nil when the
-// loader can discover the module directly from its path.
-type Require struct {
+// Repo declares the immutable Version of a repository identified by Path.
+type Repo struct {
 	Path    string
 	Version string
 	Source  *Source
 	Pos     Position
 }
 
-// Depend makes one exported skill depend on another skill selector.
-type Depend struct {
-	Skill  string
-	Target string
-	Pos    Position
+// Map projects Dir from Repo into the consumer's skill roots as Alias.
+type Map struct {
+	Repo  string
+	Dir   string
+	Alias string
+	Pos   Position
 }
 
-// Use selects a skill and its recursive skill dependencies for installation.
-type Use struct {
-	Target string
-	Pos    Position
-}
-
-// Pin forces Path to Version. Resolution fails rather than violating a higher
-// transitive minimum.
-type Pin struct {
-	Path    string
-	Version string
-	Pos     Position
-}
-
-// Exclude removes one module version from consideration.
-type Exclude struct {
-	Path    string
-	Version string
-	Pos     Position
-}
-
-// Replace redirects a module, optionally at one exact version. A replacement
-// either names another module/source or a local directory.
+// Replace redirects Repo to a local working directory.
 type Replace struct {
-	OldPath    string
-	OldVersion string
-	NewPath    string
-	NewVersion string
-	Source     *Source
-	LocalPath  string
-	Pos        Position
+	Repo      string
+	LocalPath string
+	Pos       Position
 }
 
-// IsLocal reports whether the replacement points at a working directory.
-func (r Replace) IsLocal() bool { return r.LocalPath != "" }
-
-// Disable removes a selected skill from an overlay. A disabled skill may not
-// remain necessary as a dependency of another selected skill.
+// Disable suppresses a mapping with Alias from a lower-precedence layer.
 type Disable struct {
-	Target string
-	Pos    Position
+	Alias string
+	Pos   Position
 }
 
 // Clone returns an independent shallow-data copy of f.
@@ -157,38 +87,19 @@ func (f *File) Clone() *File {
 		return nil
 	}
 	c := *f
-	if f.Source != nil {
-		s := *f.Source
-		c.Source = &s
-	}
-	c.Skills = append([]Skill(nil), f.Skills...)
-	c.Requires = cloneRequires(f.Requires)
-	c.Depends = append([]Depend(nil), f.Depends...)
-	c.Uses = append([]Use(nil), f.Uses...)
-	c.Pins = append([]Pin(nil), f.Pins...)
-	c.Excludes = append([]Exclude(nil), f.Excludes...)
-	c.Replaces = cloneReplaces(f.Replaces)
+	c.Repos = cloneRepos(f.Repos)
+	c.Maps = append([]Map(nil), f.Maps...)
+	c.Replaces = append([]Replace(nil), f.Replaces...)
 	c.Disables = append([]Disable(nil), f.Disables...)
 	return &c
 }
 
-func cloneRequires(in []Require) []Require {
-	out := append([]Require(nil), in...)
+func cloneRepos(in []Repo) []Repo {
+	out := append([]Repo(nil), in...)
 	for i := range out {
 		if out[i].Source != nil {
-			s := *out[i].Source
-			out[i].Source = &s
-		}
-	}
-	return out
-}
-
-func cloneReplaces(in []Replace) []Replace {
-	out := append([]Replace(nil), in...)
-	for i := range out {
-		if out[i].Source != nil {
-			s := *out[i].Source
-			out[i].Source = &s
+			source := *out[i].Source
+			out[i].Source = &source
 		}
 	}
 	return out

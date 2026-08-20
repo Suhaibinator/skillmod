@@ -9,21 +9,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/suhaibinator/skillmod/internal/repopath"
+	"golang.org/x/mod/semver"
 )
 
-// Kind identifies the content authenticated by an Entry.
-type Kind uint8
-
-const (
-	Tree Kind = iota
-	Manifest
-)
-
-// Entry is one authenticated module artifact.
+// Entry authenticates one immutable repository tree.
 type Entry struct {
 	Module  string
 	Version string
-	Kind    Kind
 	Hash    string
 }
 
@@ -57,18 +51,13 @@ func Read(path string) (*File, error) {
 		if len(fields) != 3 {
 			return nil, fmt.Errorf("%s:%d: expected module, version, and hash", path, line)
 		}
-		version, kind := fields[1], Tree
-		if strings.HasSuffix(version, "/skill.mod") {
-			version = strings.TrimSuffix(version, "/skill.mod")
-			kind = Manifest
+		entry := Entry{Module: fields[0], Version: fields[1], Hash: fields[2]}
+		if err := validateEntry(entry); err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
 		}
-		entry := Entry{Module: fields[0], Version: version, Kind: kind, Hash: fields[2]}
-		if !strings.HasPrefix(entry.Hash, "h1:") {
-			return nil, fmt.Errorf("%s:%d: unsupported hash %q", path, line, entry.Hash)
-		}
-		key := entryKey(entry.Module, entry.Version, entry.Kind)
+		key := entryKey(entry.Module, entry.Version)
 		if prior, ok := out.entries[key]; ok && prior.Hash != entry.Hash {
-			return nil, fmt.Errorf("%s:%d: conflicting hashes for %s %s", path, line, entry.Module, fields[1])
+			return nil, fmt.Errorf("%s:%d: conflicting hashes for %s %s", path, line, entry.Module, entry.Version)
 		}
 		out.entries[key] = entry
 	}
@@ -84,13 +73,13 @@ func (f *File) Add(entry Entry) error {
 	if f == nil {
 		return errors.New("nil sum file")
 	}
-	if entry.Module == "" || entry.Version == "" || !strings.HasPrefix(entry.Hash, "h1:") {
-		return errors.New("invalid sum entry")
+	if err := validateEntry(entry); err != nil {
+		return err
 	}
 	if f.entries == nil {
 		f.entries = make(map[string]Entry)
 	}
-	key := entryKey(entry.Module, entry.Version, entry.Kind)
+	key := entryKey(entry.Module, entry.Version)
 	if prior, ok := f.entries[key]; ok && prior.Hash != entry.Hash {
 		return fmt.Errorf("checksum mismatch for %s@%s: have %s, got %s", entry.Module, entry.Version, prior.Hash, entry.Hash)
 	}
@@ -104,7 +93,10 @@ func (f *File) Check(entry Entry) (bool, error) {
 	if f == nil {
 		return false, nil
 	}
-	prior, ok := f.entries[entryKey(entry.Module, entry.Version, entry.Kind)]
+	if err := validateEntry(entry); err != nil {
+		return false, err
+	}
+	prior, ok := f.entries[entryKey(entry.Module, entry.Version)]
 	if !ok {
 		return false, nil
 	}
@@ -124,10 +116,7 @@ func (f *File) Entries() []Entry {
 		if entries[i].Module != entries[j].Module {
 			return entries[i].Module < entries[j].Module
 		}
-		if entries[i].Version != entries[j].Version {
-			return entries[i].Version < entries[j].Version
-		}
-		return entries[i].Kind < entries[j].Kind
+		return entries[i].Version < entries[j].Version
 	})
 	return entries
 }
@@ -136,11 +125,7 @@ func (f *File) Entries() []Entry {
 func (f *File) Format() []byte {
 	var b strings.Builder
 	for _, entry := range f.Entries() {
-		version := entry.Version
-		if entry.Kind == Manifest {
-			version += "/skill.mod"
-		}
-		fmt.Fprintf(&b, "%s %s %s\n", entry.Module, version, entry.Hash)
+		fmt.Fprintf(&b, "%s %s %s\n", entry.Module, entry.Version, entry.Hash)
 	}
 	return []byte(b.String())
 }
@@ -174,6 +159,19 @@ func (f *File) Write(path string) error {
 	return os.Rename(tmpName, path)
 }
 
-func entryKey(module, version string, kind Kind) string {
-	return fmt.Sprintf("%s\x00%s\x00%d", module, version, kind)
+func entryKey(modulePath, version string) string {
+	return modulePath + "\x00" + version
+}
+
+func validateEntry(entry Entry) error {
+	if err := repopath.Check(entry.Module); err != nil {
+		return fmt.Errorf("invalid repository path %q: %w", entry.Module, err)
+	}
+	if !semver.IsValid(entry.Version) || semver.Canonical(entry.Version) != entry.Version {
+		return fmt.Errorf("repository version %q is not canonical", entry.Version)
+	}
+	if !strings.HasPrefix(entry.Hash, "h1:") {
+		return fmt.Errorf("unsupported hash %q", entry.Hash)
+	}
+	return nil
 }

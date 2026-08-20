@@ -9,10 +9,16 @@ import (
 	"github.com/suhaibinator/skillmod/internal/modfile"
 )
 
+// Layers are the committed, user-default, and repository-local configuration
+// views. Repo is always the committed view, Base includes user defaults below
+// it, and Effective additionally includes local overrides above it.
 type Layers struct {
-	Repo         *modfile.File
-	Base         *modfile.File
-	Local        *modfile.File
+	Repo      *modfile.File
+	User      *modfile.File
+	Base      *modfile.File
+	Effective *modfile.File
+	Local     *modfile.File
+
 	RepoPath     string
 	LocalPath    string
 	RepoSumPath  string
@@ -22,21 +28,12 @@ type Layers struct {
 	LocalPresent bool
 }
 
-type LoadLayerOptions struct {
-	// RepoOnly prevents user and repository-local manifests from being read at
-	// all. This is stronger than loading and later ignoring them: malformed or
-	// inaccessible personal files must not affect a repository-only operation.
-	RepoOnly bool
-}
+type LoadLayerOptions struct{ RepoOnly bool }
 
-// LoadLayers reads the committed root, folds user defaults below it, and
-// retains the repository-local overlay as the highest-precedence layer.
 func LoadLayers(repoRoot string, paths config.Paths) (Layers, error) {
 	return LoadLayersWithOptions(repoRoot, paths, LoadLayerOptions{})
 }
 
-// LoadLayersWithOptions reads the committed root and, unless RepoOnly is set,
-// folds in the two personal configuration layers.
 func LoadLayersWithOptions(repoRoot string, paths config.Paths, options LoadLayerOptions) (Layers, error) {
 	repoPath := filepath.Join(repoRoot, "skill.mod")
 	repo, err := modfile.Read(repoPath)
@@ -44,7 +41,7 @@ func LoadLayersWithOptions(repoRoot string, paths config.Paths, options LoadLaye
 		return Layers{}, err
 	}
 	layers := Layers{
-		Repo: repo, Base: repo.Clone(), RepoPath: repoPath,
+		Repo: repo, Base: repo.Clone(), Effective: repo.Clone(), RepoPath: repoPath,
 		LocalPath:    filepath.Join(repoRoot, "skill.local.mod"),
 		RepoSumPath:  filepath.Join(repoRoot, "skill.sum"),
 		LocalSumPath: filepath.Join(repoRoot, "skill.local.sum"),
@@ -55,7 +52,9 @@ func LoadLayersWithOptions(repoRoot string, paths config.Paths, options LoadLaye
 	}
 	user, err := modfile.ReadOverlay(paths.UserMod())
 	if err == nil {
-		layers.Base = MergeUserDefaults(repo, user)
+		layers.User = user
+		layers.Base = Merge(user, repo)
+		layers.Effective = layers.Base.Clone()
 		layers.UserPresent = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Layers{}, err
@@ -63,6 +62,7 @@ func LoadLayersWithOptions(repoRoot string, paths config.Paths, options LoadLaye
 	local, err := modfile.ReadOverlay(layers.LocalPath)
 	if err == nil {
 		layers.Local = local
+		layers.Effective = Merge(layers.Base, local)
 		layers.LocalPresent = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Layers{}, err
@@ -70,72 +70,64 @@ func LoadLayersWithOptions(repoRoot string, paths config.Paths, options LoadLaye
 	return layers, nil
 }
 
-// MergeUserDefaults applies a user overlay below the repository manifest.
-// Repository requirements and root policies win conflicting user defaults;
-// independent uses and constraints are retained.
-func MergeUserDefaults(repo, user *modfile.File) *modfile.File {
-	if user == nil {
-		return repo.Clone()
+// Merge applies high over low. Repositories are keyed by logical path,
+// mappings and disables by alias, and replacements by repository path.
+func Merge(low, high *modfile.File) *modfile.File {
+	if low == nil {
+		return high.Clone()
 	}
-	out := repo.Clone()
+	out := low.Clone()
+	if high == nil {
+		return out
+	}
+	out.Path, out.Overlay = high.Path, high.Overlay
+	if high.Module != "" {
+		out.Module, out.ModulePos = high.Module, high.ModulePos
+	}
+	if high.Skillmod != "" {
+		out.Skillmod, out.SkillmodPos = high.Skillmod, high.SkillmodPos
+	}
+	out.Repos = mergeRepos(out.Repos, high.Repos)
+	out.Replaces = mergeReplaces(out.Replaces, high.Replaces)
 
-	disabled := make(map[string]struct{}, len(user.Disables))
-	for _, item := range user.Disables {
-		disabled[item.Target] = struct{}{}
+	maps := make(map[string]modfile.Map, len(out.Maps)+len(high.Maps))
+	for _, item := range out.Maps {
+		maps[item.Alias] = item
 	}
-	uses := make([]modfile.Use, 0, len(user.Uses)+len(repo.Uses))
-	seenUses := make(map[string]struct{})
-	for _, item := range user.Uses {
-		if _, skip := disabled[item.Target]; skip {
-			continue
-		}
-		if _, exists := seenUses[item.Target]; !exists {
-			seenUses[item.Target] = struct{}{}
-			uses = append(uses, item)
-		}
+	disabled := make(map[string]modfile.Disable, len(out.Disables)+len(high.Disables))
+	for _, item := range out.Disables {
+		disabled[item.Alias] = item
+		delete(maps, item.Alias)
 	}
-	for _, item := range repo.Uses {
-		if _, exists := seenUses[item.Target]; !exists {
-			seenUses[item.Target] = struct{}{}
-			uses = append(uses, item)
-		}
+	for _, item := range high.Disables {
+		disabled[item.Alias] = item
+		delete(maps, item.Alias)
 	}
-	out.Uses = uses
-
-	out.Requires = mergeRequires(user.Requires, repo.Requires)
-	out.Pins = mergePins(user.Pins, repo.Pins)
-	out.Replaces = mergeReplaces(user.Replaces, repo.Replaces)
-	out.Excludes = mergeExcludes(user.Excludes, repo.Excludes)
-	// User disable directives are consumed above. Repository directives remain
-	// authoritative and may be further overridden by skill.local.mod.
+	for _, item := range high.Maps {
+		maps[item.Alias] = item
+		delete(disabled, item.Alias)
+	}
+	out.Maps = out.Maps[:0]
+	for _, item := range maps {
+		out.Maps = append(out.Maps, item)
+	}
+	out.Disables = out.Disables[:0]
+	for _, item := range disabled {
+		out.Disables = append(out.Disables, item)
+	}
 	return out
 }
 
-func mergeRequires(low, high []modfile.Require) []modfile.Require {
-	result := append([]modfile.Require(nil), low...)
-	index := make(map[string]int, len(result))
-	for i, item := range result {
-		index[item.Path] = i
-	}
-	for _, item := range high {
-		if i, exists := index[item.Path]; exists {
-			result[i] = item
-		} else {
-			index[item.Path] = len(result)
-			result = append(result, item)
-		}
-	}
-	return result
-}
+func MergeUserDefaults(repo, user *modfile.File) *modfile.File { return Merge(user, repo) }
 
-func mergePins(low, high []modfile.Pin) []modfile.Pin {
-	result := append([]modfile.Pin(nil), low...)
+func mergeRepos(low, high []modfile.Repo) []modfile.Repo {
+	result := append([]modfile.Repo(nil), low...)
 	index := make(map[string]int, len(result))
 	for i, item := range result {
 		index[item.Path] = i
 	}
 	for _, item := range high {
-		if i, exists := index[item.Path]; exists {
+		if i, ok := index[item.Path]; ok {
 			result[i] = item
 		} else {
 			index[item.Path] = len(result)
@@ -148,31 +140,14 @@ func mergePins(low, high []modfile.Pin) []modfile.Pin {
 func mergeReplaces(low, high []modfile.Replace) []modfile.Replace {
 	result := append([]modfile.Replace(nil), low...)
 	index := make(map[string]int, len(result))
-	key := func(item modfile.Replace) string { return item.OldPath + "\x00" + item.OldVersion }
 	for i, item := range result {
-		index[key(item)] = i
+		index[item.Repo] = i
 	}
 	for _, item := range high {
-		if i, exists := index[key(item)]; exists {
+		if i, ok := index[item.Repo]; ok {
 			result[i] = item
 		} else {
-			index[key(item)] = len(result)
-			result = append(result, item)
-		}
-	}
-	return result
-}
-
-func mergeExcludes(low, high []modfile.Exclude) []modfile.Exclude {
-	result := append([]modfile.Exclude(nil), low...)
-	seen := make(map[string]struct{}, len(result))
-	for _, item := range result {
-		seen[item.Path+"\x00"+item.Version] = struct{}{}
-	}
-	for _, item := range high {
-		key := item.Path + "\x00" + item.Version
-		if _, exists := seen[key]; !exists {
-			seen[key] = struct{}{}
+			index[item.Repo] = len(result)
 			result = append(result, item)
 		}
 	}

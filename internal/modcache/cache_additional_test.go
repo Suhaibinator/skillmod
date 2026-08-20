@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,37 +13,6 @@ import (
 
 	"github.com/suhaibinator/skillmod/internal/source"
 )
-
-func TestInstallRejectsSemanticallyDifferentManifestWithSameNormalizedHash(t *testing.T) {
-	t.Parallel()
-	cache, err := New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { makeWritable(cache.Root) })
-	const modulePath = "example.com/acme/skills"
-	const version = "v1.0.0"
-	// In the archived form the require is part of a #-comment because Parse
-	// does not treat a lone CR as a line ending. In the sibling response it is
-	// a live directive. HashMod normalizes the CR to LF, so these intentionally
-	// have the same normalized hash despite different dependency semantics.
-	archived := []byte("module " + modulePath + "\nskillmod 1\n# comment\rrequire example.com/acme/hidden v1.0.0 from git \"https://example.com/hidden.git\"\n")
-	sibling := []byte("module " + modulePath + "\nskillmod 1\n# comment\nrequire example.com/acme/hidden v1.0.0 from git \"https://example.com/hidden.git\"\n")
-	if HashMod(archived) != HashMod(sibling) {
-		t.Fatal("regression fixture must collide after HashMod normalization")
-	}
-	archive, err := source.BuildZip(modulePath, version, []source.File{{Name: "skill.mod", Data: archived}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = cache.Install(source.Artifact{ModulePath: modulePath, Version: version, Mod: sibling, Zip: archive})
-	if err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("Install semantic manifest mismatch error = %v", err)
-	}
-	if _, err := cache.Lookup(modulePath, version); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("mismatched artifact became visible in cache: %v", err)
-	}
-}
 
 func TestConcurrentInstallAcrossCacheInstancesConverges(t *testing.T) {
 	t.Parallel()
@@ -60,15 +28,7 @@ func TestConcurrentInstallAcrossCacheInstancesConverges(t *testing.T) {
 	t.Cleanup(func() { makeWritable(root) })
 	const modulePath = "example.com/acme/convergent"
 	const version = "v1.0.0"
-	manifest := []byte("module " + modulePath + "\nskillmod 1\n")
-	archive, err := source.BuildZip(modulePath, version, []source.File{
-		{Name: "skill.mod", Data: manifest},
-		{Name: "skills/review/SKILL.md", Data: []byte("---\nname: review\ndescription: test\n---\n")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	artifact := source.Artifact{ModulePath: modulePath, Version: version, Mod: manifest, Zip: archive}
+	artifact := testArtifact(t, modulePath, version, "---\nname: review\ndescription: test\n---\n")
 
 	start := make(chan struct{})
 	results := make(chan error, 2)
@@ -108,25 +68,21 @@ func TestEnsureVerifiesExistingEntryBeforeReuse(t *testing.T) {
 	t.Cleanup(func() { makeWritable(cache.Root) })
 	const modulePath = "example.com/acme/tamper"
 	const version = "v1.0.0"
-	manifest := []byte("module " + modulePath + "\nskillmod 1\n")
-	archive, err := source.BuildZip(modulePath, version, []source.File{{Name: "skill.mod", Data: manifest}})
+	artifact := testArtifact(t, modulePath, version, "original")
+	entry, err := cache.Install(artifact)
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := cache.Install(source.Artifact{ModulePath: modulePath, Version: version, Mod: manifest, Zip: archive})
-	if err != nil {
+	if err := os.Chmod(filepath.Join(entry.Dir, "skills", "review", "SKILL.md"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(entry.Dir, "skill.mod"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(entry.Dir, "skill.mod"), []byte("tampered"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(entry.Dir, "skills", "review", "SKILL.md"), []byte("tampered"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var fetches atomic.Int32
 	fetcher := staticFetcher{fetch: func() source.Artifact {
 		fetches.Add(1)
-		return source.Artifact{ModulePath: modulePath, Version: version, Mod: manifest, Zip: archive}
+		return artifact
 	}}
 	_, err = cache.Ensure(context.Background(), modulePath, version, fetcher)
 	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
@@ -142,7 +98,7 @@ func TestHashArchiveEnforcesEachResourceLimit(t *testing.T) {
 	const modulePath = "example.com/acme/limited"
 	const version = "v1.0.0"
 	archive, err := source.BuildZip(modulePath, version, []source.File{
-		{Name: "skill.mod", Data: []byte("module " + modulePath + "\n")},
+		{Name: "small.txt", Data: []byte("small")},
 		{Name: "large.txt", Data: bytes.Repeat([]byte("x"), 128)},
 	})
 	if err != nil {

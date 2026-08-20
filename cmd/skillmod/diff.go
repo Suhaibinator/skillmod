@@ -20,8 +20,7 @@ import (
 	"github.com/suhaibinator/skillmod/internal/engine"
 	"github.com/suhaibinator/skillmod/internal/modcache"
 	"github.com/suhaibinator/skillmod/internal/modfile"
-	"github.com/suhaibinator/skillmod/internal/resolve"
-	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -33,91 +32,78 @@ func (c *command) diff(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("diff", flag.ContinueOnError)
 	flags.SetOutput(c.stderr)
 	gitURL := flags.String("git", "", "Git repository URL")
-	registryURL := flags.String("registry", "", "registry base URL")
-	subdir := flags.String("subdir", "", "module subdirectory in a Git repository")
 	offline := flags.Bool("offline", false, "use only immutable cached versions")
 	showContent := flags.Bool("content", true, "show bounded text changes in addition to file names")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return errors.New("usage: skillmod diff [--git URL|--registry URL] [--offline] <module>@<to> | <module>@<from> <module>@<to>")
+		return errors.New("usage: skillmod diff [--git URL] [--offline] <repo>@<to> | <repo>@<from> <repo>@<to>")
 	}
-	if *gitURL != "" && *registryURL != "" {
-		return errors.New("--git and --registry are mutually exclusive")
-	}
-	if *subdir != "" && *gitURL == "" {
-		return errors.New("--subdir requires --git")
-	}
-
-	toPath, toVersion, err := exactModuleVersion(flags.Arg(flags.NArg() - 1))
+	lease, err := acquireCacheUsageLease()
 	if err != nil {
 		return err
 	}
-	fromPath, fromVersion := "", ""
+	defer lease.Close()
+
+	toPath, toQuery, err := splitRepoQuery(flags.Arg(flags.NArg() - 1))
+	if err != nil {
+		return err
+	}
+	fromPath, fromQuery := "", ""
 	if flags.NArg() == 2 {
-		fromPath, fromVersion, err = exactModuleVersion(flags.Arg(0))
+		fromPath, fromQuery, err = splitRepoQuery(flags.Arg(0))
 		if err != nil {
 			return err
 		}
 		if fromPath != toPath {
-			return fmt.Errorf("diff requires two versions of one module; got %s and %s", fromPath, toPath)
+			return fmt.Errorf("diff requires two versions of one repository; got %s and %s", fromPath, toPath)
 		}
 	}
 
 	var locator *modfile.Source
 	if *gitURL != "" {
-		locator = &modfile.Source{Kind: modfile.SourceGit, URL: *gitURL, Subdir: *subdir}
-	} else if *registryURL != "" {
-		locator = &modfile.Source{Kind: modfile.SourceRegistry, URL: *registryURL}
+		locator = &modfile.Source{URL: *gitURL}
 	}
-
-	var loader *engine.Loader
-	if fromVersion == "" || locator == nil {
-		workspace, resolveErr := resolveWorkspace(ctx, false, *offline)
-		if resolveErr != nil {
-			return resolveErr
-		}
-		selected, ok := findDiffModule(workspace.Effective.BuildList, toPath)
-		if !ok || selected.Root {
-			return fmt.Errorf("module %s is not in the effective dependency graph; provide two versions and an explicit source", toPath)
-		}
-		if selected.LocalPath != "" {
-			return fmt.Errorf("module %s is replaced by local directory %s and has no immutable version to compare", toPath, selected.LocalPath)
-		}
-		if locator == nil {
-			locator = selected.Source
-			if selected.Replacement != nil && selected.EffectivePath != toPath && flags.NArg() == 2 {
-				return fmt.Errorf("module %s is replaced by %s; provide the effective module path and an explicit source", toPath, selected.EffectivePath)
+	workspace, resolveErr := resolveWorkspace(ctx, false, *offline)
+	if resolveErr != nil && (locator == nil || fromQuery == "") {
+		return resolveErr
+	}
+	if workspace != nil {
+		for _, selected := range workspace.Effective.Repos {
+			if selected.Config.Path != toPath {
+				continue
+			}
+			if selected.LocalRoot != "" {
+				return fmt.Errorf("repository %s is replaced by local directory %s", toPath, selected.LocalRoot)
+			}
+			if locator == nil {
+				locator = selected.Config.Source
+			}
+			if fromQuery == "" {
+				fromPath, fromQuery = toPath, selected.Config.Version
 			}
 		}
-		if fromVersion == "" {
-			fromPath, fromVersion = selected.EffectivePath, selected.EffectiveVersion
-			toPath = selected.EffectivePath
-			if err := module.Check(toPath, toVersion); err != nil {
-				return fmt.Errorf("target version does not match effective module %s: %w", toPath, err)
-			}
-		}
-		loader = workspace.Loader
 	}
-	if locator == nil {
-		return fmt.Errorf("module %s has no source; set --git or --registry", toPath)
+	if locator == nil || fromQuery == "" {
+		return fmt.Errorf("repository %s is not declared; provide two refs and --git", toPath)
 	}
-	if loader == nil {
-		paths, err := config.UserPaths()
-		if err != nil {
-			return err
-		}
-		credentials, err := config.LoadCredentials(paths)
-		if err != nil {
-			return err
-		}
-		loader, err = engine.NewLoader(paths, credentials, *offline)
-		if err != nil {
-			return err
-		}
+	paths, err := config.UserPaths()
+	if err != nil {
+		return err
 	}
-
+	loader, err := engine.NewLoader(paths, *offline)
+	if err != nil {
+		return err
+	}
+	fromVersion, err := resolveDiffVersion(ctx, loader, fromPath, fromQuery, locator)
+	if err != nil {
+		return err
+	}
+	toVersion, err := resolveDiffVersion(ctx, loader, toPath, toQuery, locator)
+	if err != nil {
+		return err
+	}
 	fromEntry, err := loadDiffEntry(ctx, loader, fromPath, fromVersion, locator)
 	if err != nil {
 		return fmt.Errorf("load %s@%s: %w", fromPath, fromVersion, err)
@@ -137,37 +123,21 @@ func (c *command) diff(ctx context.Context, args []string) error {
 	return nil
 }
 
-func exactModuleVersion(value string) (string, string, error) {
-	modulePath, version, err := splitModuleQuery(value)
+func resolveDiffVersion(ctx context.Context, loader *engine.Loader, repoPath, query string, locator *modfile.Source) (string, error) {
+	if semver.IsValid(query) && semver.Canonical(query) == query {
+		return query, nil
+	}
+	resolved, err := loader.ResolveVersion(ctx, repoPath, query, locator)
 	if err != nil {
-		return "", "", err
+		return "", fmt.Errorf("resolve %s@%s: %w", repoPath, query, err)
 	}
-	if err := module.Check(modulePath, version); err != nil {
-		return "", "", fmt.Errorf("invalid module version %s: %w", value, err)
-	}
-	return modulePath, version, nil
-}
-
-func findDiffModule(buildList []resolve.Module, modulePath string) (resolve.Module, bool) {
-	for _, selected := range buildList {
-		if selected.Path == modulePath || selected.EffectivePath == modulePath {
-			return selected, true
-		}
-	}
-	return resolve.Module{}, false
+	return resolved.Version, nil
 }
 
 func loadDiffEntry(ctx context.Context, loader *engine.Loader, modulePath, version string, locator *modfile.Source) (modcache.Entry, error) {
-	request := resolve.LoadRequest{
-		Path: modulePath, Version: version, Source: locator,
-		OriginalPath: modulePath, OriginalVersion: version,
-	}
-	if _, err := loader.Load(ctx, request); err != nil {
+	entry, err := loader.Load(ctx, modfile.Repo{Path: modulePath, Version: version, Source: locator}, nil, false)
+	if err != nil {
 		return modcache.Entry{}, err
-	}
-	entry, ok := loader.Entry(modulePath, version)
-	if !ok {
-		return modcache.Entry{}, errors.New("loader did not record the immutable cache entry")
 	}
 	return entry, nil
 }
