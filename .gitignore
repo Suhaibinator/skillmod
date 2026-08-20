@@ -27,6 +27,14 @@ go.work.sum
 # env file
 .env
 
+# skillmod developer-local overlays
+skill.local.mod
+skill.local.sum
+
+# Local binaries and generated state
+/bin/
+/.skillmod/
+
 # Editor/IDE
 # .idea/
 # .vscode/
