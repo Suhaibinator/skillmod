@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -102,6 +103,13 @@ func TestDeclaredRepositoryCanBeListedAndDownloadedWithoutMapping(t *testing.T) 
 		listed := assertCommandSuccess(t, "list", "--repos")
 		if !strings.Contains(listed, "example.com/acme/standalone\tv1.0.0") {
 			t.Fatalf("list --repos output = %q", listed)
+		}
+		var view map[string]json.RawMessage
+		if output := assertCommandSuccess(t, "list", "--json"); json.Unmarshal([]byte(output), &view) != nil {
+			t.Fatalf("list --json output = %q", output)
+		}
+		if view["Repos"] == nil || view["Mappings"] == nil || view["repositories"] != nil {
+			t.Fatalf("list --json keys = %#v", view)
 		}
 		downloaded := assertCommandSuccess(t, "download")
 		if !strings.Contains(downloaded, "downloaded 1 repositories") {

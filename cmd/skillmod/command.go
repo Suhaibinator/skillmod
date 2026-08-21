@@ -56,6 +56,7 @@ Commands:
   tidy       remove unused repositories and stale sums
   cache gc   report or delete unreferenced cached snapshots
   env        print cache, configuration, and state paths
+  ui         open the embedded local skill manager
 `)
 }
 
@@ -164,7 +165,7 @@ func (c *command) runModuleCommand(ctx context.Context, name string, args []stri
 	case "get":
 		return c.get(ctx, args)
 	case "map":
-		return c.mapSkill(args)
+		return c.mapSkill(ctx, args)
 	case "sync":
 		return c.sync(ctx, args)
 	case "download":
@@ -172,7 +173,7 @@ func (c *command) runModuleCommand(ctx context.Context, name string, args []stri
 	case "update":
 		return c.update(ctx, args)
 	case "replace":
-		return c.replace(args)
+		return c.replace(ctx, args)
 	case "list":
 		return c.list(ctx, args)
 	case "diff":
@@ -183,6 +184,8 @@ func (c *command) runModuleCommand(ctx context.Context, name string, args []stri
 		return c.tidy(ctx, args)
 	case "cache":
 		return c.cache(args)
+	case "ui":
+		return c.ui(ctx, args)
 	default:
 		return fmt.Errorf("unknown command %q; run skillmod help", name)
 	}

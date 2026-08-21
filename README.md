@@ -12,9 +12,13 @@ standard agent directories with symlinks (or Windows directory junctions).
 
 ## Build
 
-Go 1.26 or newer is required.
+Go 1.26 and Node.js 24 or newer are required to build Skillmod. The Next.js
+application is exported first and embedded into the Go binary; Node.js is not
+required to run the resulting executable.
 
 ```sh
+npm ci --prefix web
+npm run build --prefix web
 go build -o bin/skillmod ./cmd/skillmod
 go test ./...
 ```
@@ -136,6 +140,7 @@ skillmod verify [--agent NAME]
 skillmod tidy
 skillmod cache gc [--delete]
 skillmod env [--json]
+skillmod ui [--port 7545] [--no-open]
 ```
 
 `--frozen` refuses missing checksum entries. `--offline` uses only the
@@ -146,6 +151,22 @@ are mapped; `tidy` removes declarations unused by committed or effective maps.
 Codex, Cursor, Gemini CLI, and GitHub Copilot project into `.agents/skills`;
 Claude Code projects into `.claude/skills`. With no `--agent`, Skillmod detects
 installed executables and repository configuration, falling back to Codex.
+
+## Local UI
+
+Run `skillmod ui` anywhere inside an initialized workspace to open the embedded
+skill manager. It serves only on `127.0.0.1`, manages the current workspace and
+its committed, local, and user layers, and stops when the CLI process exits.
+
+The UI keeps one in-memory draft per layer. Applying a draft atomically updates
+that manifest and immediately queues a sync. If sync fails, the valid manifest
+remains applied and the UI reports the workspace as unsynced so the operation
+can be retried. External manifest changes are detected before an apply and are
+never overwritten.
+
+The default URL is `http://127.0.0.1:7545/`. Use `--port` if that port is in
+use, or `--no-open` to print the URL without launching a browser. The UI server
+has no Node.js runtime dependency and does not expose a non-loopback mode.
 
 ## Integrity and safety
 
@@ -166,10 +187,20 @@ Use `skillmod env` to see the active paths. `SKILLMODCACHE`,
 ## Development
 
 ```sh
+npm ci --prefix web
+npm run lint --prefix web
+npm run typecheck --prefix web
+npm test --prefix web
+npm run build --prefix web
 go test ./...
 go test -race ./...
 go vet ./...
+go build -o bin/skillmod ./cmd/skillmod
+npm exec --prefix web -- playwright install chromium
+npm run test:e2e --prefix web
 ```
 
 The end-to-end tests create real Git repositories without upstream manifests,
-resolve tags, populate the immutable cache, project links, and verify offline.
+start the compiled binary with a runtime `PATH` that contains Git but not Node,
+drive the embedded UI in Chromium, recover from a failed sync, compare tagged
+versions, update a local overlay, and verify the projected links.

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/suhaibinator/skillmod/internal/app"
 	"github.com/suhaibinator/skillmod/internal/config"
 	"github.com/suhaibinator/skillmod/internal/engine"
 	"github.com/suhaibinator/skillmod/internal/modcache"
@@ -40,11 +41,6 @@ func (c *command) diff(ctx context.Context, args []string) error {
 	if flags.NArg() < 1 || flags.NArg() > 2 {
 		return errors.New("usage: skillmod diff [--git URL] [--offline] <repo>@<to> | <repo>@<from> <repo>@<to>")
 	}
-	lease, err := acquireCacheUsageLease()
-	if err != nil {
-		return err
-	}
-	defer lease.Close()
 
 	toPath, toQuery, err := splitRepoQuery(flags.Arg(flags.NArg() - 1))
 	if err != nil {
@@ -60,6 +56,23 @@ func (c *command) diff(ctx context.Context, args []string) error {
 			return fmt.Errorf("diff requires two versions of one repository; got %s and %s", fromPath, toPath)
 		}
 	}
+	if manager, managerErr := currentAppManager(); managerErr == nil {
+		result, diffErr := manager.Diff(ctx, app.DiffRequest{
+			Repository: toPath, From: fromQuery, To: toQuery, Source: *gitURL,
+			Offline: *offline, Content: *showContent,
+		})
+		if diffErr != nil {
+			return diffErr
+		}
+		writeStructuredDiff(c.stdout, result)
+		return nil
+	}
+
+	lease, err := acquireCacheUsageLease()
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
 
 	var locator *modfile.Source
 	if *gitURL != "" {
@@ -121,6 +134,32 @@ func (c *command) diff(ctx context.Context, args []string) error {
 		fmt.Fprintln(c.stdout, "no content changes")
 	}
 	return nil
+}
+
+func writeStructuredDiff(out io.Writer, result app.DiffResult) {
+	fmt.Fprintf(out, "diff %s@%s %s@%s\n", result.Repository, result.FromVersion, result.Repository, result.ToVersion)
+	for _, change := range result.Changes {
+		status := "M"
+		switch change.Status {
+		case "added":
+			status = "A"
+		case "deleted":
+			status = "D"
+		}
+		fmt.Fprintf(out, "%s %s\n", status, safeDiffText(change.Path))
+		if change.OldMode != 0 && change.NewMode != 0 && change.OldMode != change.NewMode {
+			fmt.Fprintf(out, "  mode %04o => %04o\n", change.OldMode, change.NewMode)
+		}
+		if change.Content != "" {
+			fmt.Fprint(out, change.Content)
+			if !strings.HasSuffix(change.Content, "\n") {
+				fmt.Fprintln(out)
+			}
+		}
+	}
+	if len(result.Changes) == 0 {
+		fmt.Fprintln(out, "no content changes")
+	}
 }
 
 func resolveDiffVersion(ctx context.Context, loader *engine.Loader, repoPath, query string, locator *modfile.Source) (string, error) {

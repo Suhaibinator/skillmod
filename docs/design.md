@@ -107,3 +107,25 @@ Reconciliation rejects symlinked projection parents and unmanaged collisions,
 stages link updates before committing them, and prunes only previously owned
 links. Verification rechecks sums, cache trees, mapped skill metadata,
 ownership state, and link targets without modifying the repository.
+
+## Embedded local UI
+
+`skillmod ui` starts an ephemeral loopback-only HTTP server for one current
+workspace. Its Next.js application is statically exported during the build and
+embedded into the CLI binary; the Go process supplies the runtime `/api/v1`
+JSON API. There is no Node.js runtime, persistent daemon, remote listener, or
+registry service.
+
+Both the CLI and HTTP handlers use the same root-aware application operations.
+The initial workspace snapshot reads manifests, sums, cache metadata, link
+state, and agent detection without contacting Git. Network access and
+manifest, checksum, cache, or projection mutations run through a single
+cancellable background-job queue; workspace reads may refresh only the
+cache-GC reachability record.
+
+The server holds at most one draft for each committed, local, and user layer.
+A draft records the exact source-file revision. Apply revalidates that revision
+and the merged effective configuration, atomically writes only that layer, and
+then syncs the current workspace. A revision conflict preserves the draft. A
+post-write sync failure preserves the new manifest and surfaces an unsynced
+state rather than attempting an unsafe rollback of checksum or link effects.

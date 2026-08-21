@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/suhaibinator/skillmod/internal/app"
 	"github.com/suhaibinator/skillmod/internal/config"
 	"github.com/suhaibinator/skillmod/internal/engine"
 	"github.com/suhaibinator/skillmod/internal/linker"
@@ -99,24 +100,14 @@ func (c *command) sync(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("usage: skillmod sync [--repo-only] [--frozen] [--offline] [--agent NAME] [--json]")
 	}
-	lease, err := acquireCacheUsageLease()
+	manager, err := currentAppManager()
 	if err != nil {
 		return err
 	}
-	defer lease.Close()
-	workspace, err := resolveWorkspaceWithChecksums(ctx, *repoOnly, *offline, *frozen)
-	if err != nil {
-		return err
-	}
-	if err := reconcileSums(workspace, *frozen); err != nil {
-		return err
-	}
-	exports := projectionExports(workspace.Effective)
-	projector, err := linker.New(workspace.Paths.State)
-	if err != nil {
-		return err
-	}
-	result, err := projector.Reconcile(ctx, workspace.Root, exports, agents)
+	result, err := manager.Sync(ctx, app.SyncOptions{
+		DownloadOptions: app.DownloadOptions{RepoOnly: *repoOnly, Frozen: *frozen, Offline: *offline},
+		Agents:          []linker.Agent(agents),
+	})
 	if err != nil {
 		return err
 	}
@@ -125,13 +116,13 @@ func (c *command) sync(ctx context.Context, args []string) error {
 			Repositories int           `json:"repositories"`
 			Skills       int           `json:"skills"`
 			Links        linker.Result `json:"links"`
-		}{len(workspace.Effective.Repos), len(exports), result})
+		}{len(result.Repositories), len(result.Skills), result.Links})
 	}
-	for _, warning := range result.Warnings {
+	for _, warning := range result.Links.Warnings {
 		fmt.Fprintf(c.stderr, "warning: %s\n", warning)
 	}
 	fmt.Fprintf(c.stdout, "synced %d repositories and %d skills (%d created, %d updated, %d removed)\n",
-		len(workspace.Effective.Repos), len(exports), len(result.Created), len(result.Updated), len(result.Removed))
+		len(result.Repositories), len(result.Skills), len(result.Links.Created), len(result.Links.Updated), len(result.Links.Removed))
 	return nil
 }
 
@@ -147,19 +138,15 @@ func (c *command) download(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("usage: skillmod download [--repo-only] [--frozen] [--offline]")
 	}
-	lease, err := acquireCacheUsageLease()
+	manager, err := currentAppManager()
 	if err != nil {
 		return err
 	}
-	defer lease.Close()
-	workspace, err := resolveWorkspaceWithChecksums(ctx, *repoOnly, *offline, *frozen)
+	result, err := manager.Download(ctx, app.DownloadOptions{RepoOnly: *repoOnly, Frozen: *frozen, Offline: *offline})
 	if err != nil {
 		return err
 	}
-	if err := reconcileSums(workspace, *frozen); err != nil {
-		return err
-	}
-	fmt.Fprintf(c.stdout, "downloaded %d repositories\n", len(workspace.Effective.Repos))
+	fmt.Fprintf(c.stdout, "downloaded %d repositories\n", len(result.Repositories))
 	return nil
 }
 
@@ -414,30 +401,37 @@ func (c *command) list(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("usage: skillmod list [--repos] [--json] [--repo-only] [--offline]")
 	}
-	lease, err := acquireCacheUsageLease()
-	if err != nil {
-		return err
-	}
-	defer lease.Close()
-	workspace, err := resolveWorkspace(ctx, *repoOnly, *offline)
+	manager, err := currentAppManager()
 	if err != nil {
 		return err
 	}
 	if *jsonOutput {
-		return json.NewEncoder(c.stdout).Encode(workspace.Effective)
+		view, inspectErr := manager.InspectResolved(ctx, app.DownloadOptions{RepoOnly: *repoOnly, Offline: *offline})
+		if inspectErr != nil {
+			return inspectErr
+		}
+		return json.NewEncoder(c.stdout).Encode(view)
+	}
+	result, err := manager.Inspect(ctx, app.DownloadOptions{RepoOnly: *repoOnly, Offline: *offline})
+	if err != nil {
+		return err
 	}
 	if *reposOnly {
-		for _, item := range workspace.Effective.Repos {
-			version := item.Config.Version
-			if item.LocalRoot != "" {
-				version += " => " + item.LocalRoot
+		for _, item := range result.Repositories {
+			version := item.Repository.Version
+			if item.LocalPath != "" {
+				version += " => " + item.LocalPath
 			}
-			fmt.Fprintf(c.stdout, "%s\t%s\n", item.Config.Path, version)
+			fmt.Fprintf(c.stdout, "%s\t%s\n", item.Repository.Path, version)
 		}
 		return nil
 	}
-	for _, item := range workspace.Effective.Mappings {
-		fmt.Fprintf(c.stdout, "%s\t%s\t%s@%s:%s\n", item.Config.Alias, item.MetadataName, item.Config.Repo, item.Repository.Config.Version, item.Config.Dir)
+	versions := make(map[string]string, len(result.Repositories))
+	for _, repository := range result.Repositories {
+		versions[repository.Repository.Path] = repository.Repository.Version
+	}
+	for _, item := range result.Skills {
+		fmt.Fprintf(c.stdout, "%s\t%s\t%s@%s:%s\n", item.Mapping.Alias, item.MetadataName, item.Mapping.Repo, versions[item.Mapping.Repo], item.Mapping.Dir)
 	}
 	return nil
 }
@@ -453,29 +447,14 @@ func (c *command) verify(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("usage: skillmod verify [--agent NAME]")
 	}
-	lease, err := acquireCacheUsageLease()
+	manager, err := currentAppManager()
 	if err != nil {
 		return err
 	}
-	defer lease.Close()
-	workspace, err := resolveWorkspaceWithChecksums(ctx, false, true, true)
+	result, err := manager.Verify(ctx, app.VerifyOptions{Agents: []linker.Agent(agents)})
 	if err != nil {
 		return err
 	}
-	for _, repo := range workspace.Effective.Repos {
-		if repo.Entry != nil {
-			if err := workspace.Loader.Cache.Verify(*repo.Entry); err != nil {
-				return err
-			}
-		}
-	}
-	projector, err := linker.New(workspace.Paths.State)
-	if err != nil {
-		return err
-	}
-	if err := projector.Verify(workspace.Root, projectionExports(workspace.Effective), agents); err != nil {
-		return err
-	}
-	fmt.Fprintf(c.stdout, "verified %d repositories and %d skills\n", len(workspace.Effective.Repos), len(workspace.Effective.Mappings))
+	fmt.Fprintf(c.stdout, "verified %d repositories and %d skills\n", result.Repositories, result.Skills)
 	return nil
 }
