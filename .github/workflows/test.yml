@@ -7,68 +7,75 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
+  core:
+    # Default workspace members: everything except the GPUI app.
+    #
+    # Test notes:
+    # - Tests never depend on the runner's Git identity or config: they set
+    #   their own author/committer and use GIT_CONFIG_NOSYSTEM and a
+    #   temporary HOME (and USERPROFILE on Windows).
+    # - Windows links are directory junctions, which need neither
+    #   administrator rights nor Developer Mode; no symlink setup is needed.
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      # Same bytes on every OS: Git for Windows defaults to
+      # core.autocrlf=true, which would check sources out with CRLF.
+      - run: git config --global core.autocrlf false
+      - run: git config --global core.eol lf
+      # Deep temporary trees (Git mirrors under the cache) can pass
+      # MAX_PATH; Rust handles long paths itself, Git needs this.
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24.x"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.x"
-          cache: true
-      - run: npm ci --prefix web
-      - run: npm run lint --prefix web
-      - run: npm run typecheck --prefix web
-      - run: npm test --prefix web
-      - run: npm run build --prefix web
-      - run: go test -count=1 ./...
-      - run: go build ./cmd/skillmod
+      # Installs the toolchain and components pinned in rust-toolchain.toml
+      # (rustup reads the file from the checkout), so CI and local builds
+      # use the same compiler, clippy, and rustfmt.
+      - run: rustup toolchain install --no-self-update
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
-  race-and-vet:
+  app-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Toolchain from rust-toolchain.toml, as in the core job.
+      - run: rustup toolchain install --no-self-update
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+  app-linux:
+    # The GPUI app on Linux (X11 and Wayland back ends compiled in). The
+    # other crates are checked on Linux by the core job. Windows app builds
+    # are out of scope for now. Packages: docs/architecture.md ("Linux").
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24.x"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.x"
-          cache: true
-      - run: npm ci --prefix web
-      - run: npm run build --prefix web
-      - run: go test -race -count=1 ./...
-      - run: go vet ./...
-
-  embedded-ui-smoke:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24.x"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.x"
-          cache: true
-      - run: npm ci --prefix web
-      - run: npm run build --prefix web
-      - run: go build -o skillmod-e2e ./cmd/skillmod
-      - run: npx playwright install --with-deps chromium
-        working-directory: web
-      - run: npm run test:e2e
-        working-directory: web
-        env:
-          SKILLMOD_E2E_BINARY: ${{ github.workspace }}/skillmod-e2e
+      # Link-time libraries GPUI 0.2.2 needs: libxcb (x11rb's XCB
+      # connection), libxkbcommon and libxkbcommon-x11 (keyboard). Wayland,
+      # fontconfig and Vulkan are loaded at run time and FreeType is built
+      # from source, so none of them is needed to build or test.
+      - run: sudo apt-get update
+      - run: >-
+          sudo apt-get install -y --no-install-recommends
+          libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      # Toolchain from rust-toolchain.toml, as in the core job.
+      - run: rustup toolchain install --no-self-update
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p skillmod-app
+      - run: cargo clippy --locked -p skillmod-app --all-targets -- -D warnings
+      # Headless: GPUI's test platform needs no display, GPU, or fonts.
+      - run: cargo test --locked -p skillmod-app
