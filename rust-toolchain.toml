@@ -1,0 +1,6 @@
+# The toolchain every build, test, and CI job uses. See docs/architecture.md
+# ("Toolchain and GPUI pin") before changing it.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
