@@ -1,0 +1,40 @@
+[package]
+name = "skillmod-app"
+description = "The Skillmod desktop app (GPUI front end)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "skillmod_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "skillmod-app"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui-component.workspace = true
+skillmod-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Not used directly: a version cap for the Linux build. gpui 0.2.2 pulls in
+# xattr 0.2.3 (gpui_http_client -> zed-async-tar), which reads
+# `libc::ENOATTR`; libc 0.2.190 removed that constant on Linux, so xattr no
+# longer compiles there. Cargo resolves one libc 0.2.x for every target, so
+# this cap applies workspace-wide (and keeps mio <= 1.2.4 and
+# getrandom 0.4 <= 0.4.3, whose newer releases need libc >= 0.2.190).
+# Remove it when the gpui upgrade drops xattr 0.2. See docs/architecture.md
+# ("Linux").
+libc = ">=0.2.183, <0.2.190"
