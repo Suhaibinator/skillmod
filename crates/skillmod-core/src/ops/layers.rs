@@ -108,12 +108,14 @@ impl Workspace {
         to_m.remove_disable(&request.name);
 
         // Drop the source layer's declaration when nothing there uses it
-        // any more and the target now declares the same version.
+        // any more and the target now declares the same version from the
+        // same URL (a local declaration that only changes the URL still
+        // decides where the skill comes from).
         let mut declaration_removed = false;
         let source_unused = !from_m.maps.iter().any(|m| m.repo == map.repo);
-        let target_same = to_m
-            .repo(&map.repo)
-            .is_some_and(|d| d.version == effective.decl.version);
+        let target_same = to_m.repo(&map.repo).is_some_and(|d| {
+            d.version == effective.decl.version && d.source == effective.decl.source
+        });
         if source_unused && target_same && from_m.repo(&map.repo).is_some() {
             let mut candidate = from_m.clone();
             candidate.repos.retain(|r| r.path != map.repo);

@@ -17,7 +17,8 @@
 //! # Leases
 //!
 //! Readers hold a shared [`CacheLease`] for as long as cache paths are live
-//! (e.g. across a sync). `cache gc --delete` takes an exclusive lease. Leases
+//! (e.g. across a sync). `cache gc --delete` takes an exclusive lease, which
+//! also removes staging directories left by killed installs. Leases
 //! use an OS file lock (`std::fs::File::lock` / `lock_shared`) plus an
 //! in-process `RwLock`, so they work across processes and between threads.
 
@@ -150,25 +151,29 @@ struct LocalState {
 }
 
 impl LocalLock {
-    fn acquire(&self, mode: LeaseMode) {
+    /// Waits for the lock; cancelling `task` stops waiting.
+    fn acquire(&self, mode: LeaseMode, task: &TaskContext) -> Result<()> {
+        // No writer priority: shared leases nest (a caller holding a lease
+        // may call `install`, which takes its own), and writer priority
+        // would deadlock that.
+        let blocked = |state: &LocalState| match mode {
+            LeaseMode::Shared => state.writer,
+            LeaseMode::Exclusive => state.writer || state.readers > 0,
+        };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match mode {
-            LeaseMode::Shared => {
-                // No writer priority: shared leases nest (a caller holding a
-                // lease may call `install`, which takes its own), and writer
-                // priority would deadlock that.
-                while state.writer {
-                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                state.readers += 1;
-            }
-            LeaseMode::Exclusive => {
-                while state.writer || state.readers > 0 {
-                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                state.writer = true;
-            }
+        while blocked(&state) {
+            task.check()?;
+            state = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
+        match mode {
+            LeaseMode::Shared => state.readers += 1,
+            LeaseMode::Exclusive => state.writer = true,
+        }
+        Ok(())
     }
 
     fn release(&self, mode: LeaseMode) {
@@ -267,37 +272,87 @@ impl SnapshotCache {
 
     /// Acquires a lease, blocking until available.
     pub fn lease(&self, mode: LeaseMode) -> Result<CacheLease> {
+        self.lease_cancellable(mode, &TaskContext::none())
+    }
+
+    /// Acquires a lease, waiting until available or until `task` is
+    /// cancelled ([`StoreError::Cancelled`]).
+    pub fn lease_cancellable(&self, mode: LeaseMode, task: &TaskContext) -> Result<CacheLease> {
         let lock_path = self.lock_path();
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
         }
         let local = local_lock(&lock_path);
-        local.acquire(mode);
-        let file = (|| {
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)?;
-            match mode {
-                LeaseMode::Shared => file.lock_shared()?,
-                LeaseMode::Exclusive => file.lock()?,
-            }
-            Ok::<_, std::io::Error>(file)
-        })();
+        local.acquire(mode, task)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| StoreError::io(&lock_path, e))
+            .and_then(|file| {
+                crate::fsutil::lock_file(&file, mode == LeaseMode::Shared, &lock_path, task)
+                    .map(|()| file)
+            });
         match file {
-            Ok(file) => Ok(CacheLease {
-                mode,
-                lock_path,
-                local,
-                file: Some(file),
-            }),
+            Ok(file) => {
+                let lease = CacheLease {
+                    mode,
+                    lock_path,
+                    local,
+                    file: Some(file),
+                };
+                if mode == LeaseMode::Exclusive {
+                    self.remove_abandoned_staging();
+                }
+                Ok(lease)
+            }
             Err(e) => {
                 local.release(mode);
-                Err(StoreError::io(&lock_path, e))
+                Err(e)
             }
         }
+    }
+
+    /// Removes `.install-*` staging directories (read-only once staged)
+    /// left by installs that were killed. Only called while holding an
+    /// exclusive lease: every install holds a shared lease, so none is
+    /// running. Best effort.
+    fn remove_abandoned_staging(&self) {
+        fn walk(dir: &Path) {
+            let Ok(children) = fs::read_dir(dir) else {
+                return;
+            };
+            for child in children.flatten() {
+                let Ok(kind) = child.file_type() else {
+                    continue;
+                };
+                if !kind.is_dir() {
+                    continue;
+                }
+                let name = child.file_name();
+                let name = name.to_string_lossy();
+                if name == "@v" {
+                    let Ok(versions) = fs::read_dir(child.path()) else {
+                        continue;
+                    };
+                    for version in versions.flatten() {
+                        if version
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".install-")
+                            && version.file_type().is_ok_and(|t| t.is_dir())
+                        {
+                            let _ = remove_tree(&version.path());
+                        }
+                    }
+                } else if !name.starts_with('.') {
+                    walk(&child.path());
+                }
+            }
+        }
+        walk(&self.root);
     }
 
     /// `<root>.lock`, with symlinks in the root resolved.
@@ -378,7 +433,7 @@ impl SnapshotCache {
     /// or [`crate::StoreError::SourceMismatch`] otherwise.
     pub fn install(&self, snapshot: &Snapshot, task: &TaskContext) -> Result<CacheEntry> {
         task.check()?;
-        let _lease = self.lease(LeaseMode::Shared)?;
+        let _lease = self.lease_cancellable(LeaseMode::Shared, task)?;
         let repo = &snapshot.repo;
         let version = &snapshot.version.version;
         let context = format!("{repo}@{version}");
@@ -544,7 +599,7 @@ impl SnapshotCache {
     /// [`StoreError::ChecksumMismatch`] and changes nothing.
     pub fn rebind(&self, snapshot: &Snapshot, task: &TaskContext) -> Result<CacheRebind> {
         task.check()?;
-        let _lease = self.lease(LeaseMode::Shared)?;
+        let _lease = self.lease_cancellable(LeaseMode::Shared, task)?;
         let repo = &snapshot.repo;
         let version = &snapshot.version.version;
         validate_files(

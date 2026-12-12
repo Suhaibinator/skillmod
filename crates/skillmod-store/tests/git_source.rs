@@ -951,3 +951,128 @@ fn list_tags_includes_other_tags_pinned_as_commits() {
     );
     assert_eq!(offline.list_tags(&none()).unwrap(), tags);
 }
+
+/// Cancellation is honored while another process holds the mirror lock
+/// (a long clone or fetch of the same source).
+#[test]
+fn cancellation_interrupts_waiting_for_the_mirror_lock() {
+    require_git!();
+    let temp = Temp::new();
+    let repo = TestRepo::new(temp.path(), "src");
+    repo.write("README.md", "x\n");
+    repo.commit("initial", "2025-01-01T00:00:00Z");
+    repo.tag("v1.0.0");
+    let id = repo_path("example.com/acme/locked");
+    let vcs = temp.path().join("vcs");
+    let git = source(repo.url(), &vcs, false, Limits::default());
+    std::fs::create_dir_all(&vcs).unwrap();
+    let mut lock_path = git.mirror_dir().into_os_string();
+    lock_path.push(".lock");
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+    // Release eventually so a regression fails instead of hanging.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        drop(holder);
+    });
+
+    let task = TaskContext::none();
+    let cancel = task.cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = git.resolve(&id, &q("v1.0.0"), &task).unwrap_err();
+    let waited = started.elapsed();
+    assert!(matches!(err, StoreError::Cancelled), "{err}");
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "cancellation took {waited:?}"
+    );
+    release.join().unwrap();
+}
+
+/// Git leaves `*.lock` files behind when it is killed while updating refs
+/// (cancellation, a crash, power loss). Holding the mirror lock, skillmod
+/// knows no other Git process is updating the mirror, so they are stale and
+/// must not break every later fetch.
+#[test]
+fn stale_ref_locks_do_not_break_fetch() {
+    require_git!();
+    let temp = Temp::new();
+    let repo = TestRepo::new(temp.path(), "src");
+    repo.write("README.md", "x\n");
+    repo.commit("initial", "2025-01-01T00:00:00Z");
+    repo.tag("v1.0.0");
+    let id = repo_path("example.com/acme/stale");
+    let vcs = temp.path().join("vcs");
+    let git = source(repo.url(), &vcs, false, Limits::default());
+    git.resolve(&id, &q("v1.0.0"), &none()).unwrap();
+
+    repo.write("README.md", "y\n");
+    repo.commit("second", "2025-01-02T00:00:00Z");
+    repo.tag("v1.1.0");
+    let mirror = git.mirror_dir();
+    std::fs::create_dir_all(mirror.join("refs/tags")).unwrap();
+    std::fs::write(mirror.join("refs/tags/v1.1.0.lock"), "").unwrap();
+    std::fs::write(mirror.join("refs/heads/main.lock"), "").unwrap();
+    std::fs::write(mirror.join("packed-refs.lock"), "").unwrap();
+
+    let fresh = source(repo.url(), &vcs, false, Limits::default());
+    let resolved = fresh.resolve(&id, &q("v1.1.0"), &none()).unwrap();
+    assert_eq!(resolved.revision, repo.commit_id("v1.1.0"));
+    assert!(!mirror.join("refs/tags/v1.1.0.lock").exists());
+    assert!(!mirror.join("packed-refs.lock").exists());
+}
+
+/// A clone staging directory left by a killed process is removed by the
+/// next clone of the same source; another source's is left alone.
+#[test]
+fn abandoned_clone_staging_is_removed() {
+    require_git!();
+    let temp = Temp::new();
+    let repo = TestRepo::new(temp.path(), "src");
+    repo.write("README.md", "x\n");
+    repo.commit("initial", "2025-01-01T00:00:00Z");
+    repo.tag("v1.0.0");
+    let vcs = temp.path().join("vcs");
+    let git = source(repo.url(), &vcs, false, Limits::default());
+    let name = git
+        .mirror_dir()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mine = vcs.join(format!(".{name}-clone-999-1-1"));
+    let theirs = vcs.join(".git-0000-clone-999-1-1");
+    for dir in [&mine, &theirs] {
+        std::fs::create_dir_all(dir.join("objects/pack")).unwrap();
+        std::fs::write(dir.join("objects/pack/tmp_pack_x"), "partial").unwrap();
+        let mut perms = std::fs::metadata(dir.join("objects/pack/tmp_pack_x"))
+            .unwrap()
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(dir.join("objects/pack/tmp_pack_x"), perms).unwrap();
+    }
+    git.resolve(
+        &repo_path("example.com/acme/staging"),
+        &q("v1.0.0"),
+        &none(),
+    )
+    .unwrap();
+    assert!(!mine.exists());
+    assert!(theirs.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&vcs)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("clone"))
+        .collect();
+    assert_eq!(leftovers, [".git-0000-clone-999-1-1"]);
+}

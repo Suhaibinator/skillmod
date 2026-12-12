@@ -1,6 +1,6 @@
 //! Adopting an unmanaged skill into a manifest (desktop app).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use skillmod_store::git::GitUrl;
 use skillmod_store::manifest::SkillDir;
@@ -16,6 +16,7 @@ use super::get::{GetOutcome, GetRequest};
 use crate::edit::Preconditions;
 use crate::error::{CoreError, Result};
 use crate::task::Task;
+use crate::util::io_err;
 use crate::workspace::Workspace;
 
 /// Inputs to [`Workspace::adopt`].
@@ -165,11 +166,13 @@ impl Workspace {
         )?;
         let moved_to = if request.move_aside {
             let target = self.adopt_backup_path(&request.path);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| crate::util::io_err(parent, e))?;
+            if let Err(e) = move_dir(&request.path, &target) {
+                // Put the manifests and sums back: a skill.mod mapping a
+                // skill whose place is still taken would only fail the next
+                // sync, and the caller gets no edits to undo.
+                let _ = self.undo(&get.edits, &Task::new());
+                return Err(e);
             }
-            std::fs::rename(&request.path, &target)
-                .map_err(|e| crate::util::io_err(&request.path, e))?;
             Some(target)
         } else {
             None
@@ -179,5 +182,111 @@ impl Workspace {
             moved_to,
             content_differs,
         })
+    }
+}
+
+/// Moves directory `from` to `to` (whose parent is created). A rename
+/// across volumes (another drive on Windows, another file system on Unix)
+/// fails, so then the tree is copied next to `to` first and the original
+/// removed only once the copy is complete.
+fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    let parent = to.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copy_then_remove(from, to),
+        Err(e) => Err(io_err(from, e)),
+    }
+}
+
+fn copy_then_remove(from: &Path, to: &Path) -> Result<()> {
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staging = to.with_file_name(format!(".{name}.partial-{}", std::process::id()));
+    if let Err(e) = copy_tree(from, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    std::fs::rename(&staging, to).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        io_err(to, e)
+    })?;
+    std::fs::remove_dir_all(from).map_err(|e| io_err(from, e))
+}
+
+/// Copies a directory tree, keeping symbolic links as links.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir(to).map_err(|e| io_err(to, e))?;
+    for entry in std::fs::read_dir(from).map_err(|e| io_err(from, e))? {
+        let entry = entry.map_err(|e| io_err(from, e))?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let kind = entry.file_type().map_err(|e| io_err(&src, e))?;
+        if kind.is_symlink() {
+            let target = std::fs::read_link(&src).map_err(|e| io_err(&src, e))?;
+            symlink_like(&src, &target, &dst)?;
+        } else if kind.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst).map_err(|e| io_err(&src, e))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink_like(_src: &Path, target: &Path, dst: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, dst).map_err(|e| io_err(dst, e))
+}
+
+#[cfg(windows)]
+fn symlink_like(src: &Path, target: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    let dir = std::fs::symlink_metadata(src)
+        .map(|m| m.file_type().is_symlink_dir())
+        .map_err(|e| io_err(src, e))?;
+    if dir {
+        std::os::windows::fs::symlink_dir(target, dst)
+    } else {
+        std::os::windows::fs::symlink_file(target, dst)
+    }
+    .map_err(|e| io_err(dst, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_then_remove_moves_the_whole_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("review");
+        std::fs::create_dir_all(from.join("scripts")).unwrap();
+        std::fs::write(from.join("SKILL.md"), "---\nname: review\n---\n").unwrap();
+        std::fs::write(from.join("scripts/run.sh"), "echo hi\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("SKILL.md", from.join("link")).unwrap();
+        let to = tmp.path().join("backups/1/review");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+
+        copy_then_remove(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(
+            std::fs::read_to_string(to.join("scripts/run.sh")).unwrap(),
+            "echo hi\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(to.join("link")).unwrap(),
+            Path::new("SKILL.md")
+        );
+        // No staging folder left behind.
+        let left: Vec<_> = std::fs::read_dir(to.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("review")]);
     }
 }

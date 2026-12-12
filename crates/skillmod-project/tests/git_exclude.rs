@@ -5,7 +5,7 @@ mod support;
 use std::fs;
 use std::path::Path;
 
-use skillmod_project::git_exclude::{exclude_path, render, write_block};
+use skillmod_project::git_exclude::{exclude_path, render, render_labeled, write_block};
 use support::{Tmp, git_init, have_git};
 
 fn entries(items: &[&str]) -> Vec<String> {
@@ -89,6 +89,48 @@ fn render_keeps_lines_after_an_unterminated_begin_marker() {
     assert_eq!(
         render(existing, &entries(&["/x"])),
         "/user-line\n\n# BEGIN skillmod\n/x\n# END skillmod\n"
+    );
+}
+
+#[test]
+fn labeled_blocks_are_kept_by_other_roots_and_dropped_when_stale() {
+    let existing = "/user\n\n# BEGIN skillmod /w/svc\n/svc/x\n# END skillmod /w/svc\n\n# BEGIN skillmod\n/a\n# END skillmod\n";
+    // The unlabeled block is current: nothing changes.
+    assert_eq!(render(existing, &entries(&["/a"])), existing);
+    // Updating it keeps the labeled block.
+    assert_eq!(
+        render(existing, &entries(&["/b"])),
+        "/user\n\n# BEGIN skillmod /w/svc\n/svc/x\n# END skillmod /w/svc\n\n# BEGIN skillmod\n/b\n# END skillmod\n"
+    );
+    // Updating the labeled block keeps the unlabeled one.
+    assert_eq!(
+        render_labeled(existing, Some("/w/svc"), &entries(&["svc/y"]), &|_| false),
+        "/user\n\n# BEGIN skillmod\n/a\n# END skillmod\n\n# BEGIN skillmod /w/svc\n/svc/y\n# END skillmod /w/svc\n"
+    );
+    // Updating the blocks in turn does not accumulate blank lines.
+    let mut text = existing.to_owned();
+    for round in 0..4 {
+        let entry = format!("/e{round}");
+        text = render(&text, &entries(&[entry.as_str()]));
+        text = render_labeled(&text, Some("/w/svc"), &entries(&[entry.as_str()]), &|_| {
+            false
+        });
+        assert!(!text.contains("\n\n\n"), "{text:?}");
+        assert_eq!(text.matches("\n\n").count(), 2, "{text:?}");
+    }
+    // A stale labeled block is dropped.
+    assert_eq!(
+        render_labeled(existing, None, &entries(&["/a"]), &|label| label
+            == "/w/svc"),
+        "/user\n\n# BEGIN skillmod\n/a\n# END skillmod\n"
+    );
+}
+
+#[test]
+fn render_escapes_wildcards() {
+    assert_eq!(
+        render("", &entries(&["/my [svc]/*?/x"])),
+        "# BEGIN skillmod\n/my \\[svc]/\\*\\?/x\n# END skillmod\n"
     );
 }
 

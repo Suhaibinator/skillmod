@@ -820,6 +820,106 @@ fn refresh_git_exclude_uses_the_ownership_record() {
     );
 }
 
+/// Runs `git` in `dir` with an isolated configuration and returns stdout.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join(".no-global-gitconfig"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn untracked(dir: &Path) -> String {
+    git_in(dir, &["status", "--porcelain", "--untracked-files=all"])
+}
+
+#[test]
+fn exclude_entries_are_anchored_at_a_nested_skillmod_root() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fixture::with_git("git");
+    git_init(&fx.repo.path);
+    let svc = fx.repo.mkdir("svc");
+    let other = fx.repo.mkdir("other");
+    let target = fx.skill("v1", "alpha");
+    let beta = fx.skill("v1", "beta");
+    for (root, skill, name) in [(&svc, &target, "alpha"), (&other, &beta, "beta")] {
+        let plan = plan_projection(&repo_scope(root), &agents(&["claude", "codex"]));
+        let report = fx.linker.reconcile(&plan, &[req(name, skill)]).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        fs::write(root.join("skill.local.mod"), "skillmod 1\n").unwrap();
+        fs::write(root.join("skill.local.sum"), "").unwrap();
+    }
+    // Both nested roots keep their own entries; nothing is left untracked.
+    assert_eq!(untracked(&fx.repo.path), "");
+    // Re-syncing one root keeps the other's block.
+    fx.linker
+        .reconcile(
+            &plan_projection(&repo_scope(&svc), &agents(&["claude", "codex"])),
+            &[req("alpha", &target)],
+        )
+        .unwrap();
+    assert_eq!(untracked(&fx.repo.path), "");
+}
+
+#[test]
+fn linked_worktrees_keep_each_others_exclude_entries() {
+    if !have_git() {
+        return;
+    }
+    let fx = Fixture::with_git("git");
+    git_init(&fx.repo.path);
+    git_in(
+        &fx.repo.path,
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let parent = Tmp::new();
+    let wt = parent.join("wt");
+    git_in(
+        &fx.repo.path,
+        &["worktree", "add", "-q", wt.to_str().unwrap()],
+    );
+    let wt = canon(&wt);
+    let alpha = fx.skill("v1", "alpha");
+    let beta = fx.skill("v1", "beta");
+    let ids = agents(&["claude", "codex"]);
+    fx.linker
+        .reconcile(
+            &plan_projection(&repo_scope(&wt), &ids),
+            &[req("beta", &beta)],
+        )
+        .unwrap();
+    fs::write(wt.join("skill.local.mod"), "skillmod 1\n").unwrap();
+    assert_eq!(untracked(&wt), "");
+    fx.linker
+        .reconcile(
+            &plan_projection(&repo_scope(&fx.repo.path), &ids),
+            &[req("alpha", &alpha)],
+        )
+        .unwrap();
+    assert_eq!(untracked(&fx.repo.path), "");
+    assert_eq!(untracked(&wt), "", "the main worktree's sync un-ignored wt");
+    // A removed worktree's block is dropped on the next write.
+    git_in(
+        &fx.repo.path,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    fx.linker.refresh_git_exclude(&fx.repo.path).unwrap();
+    let text = fs::read_to_string(fx.repo.join(".git/info/exclude")).unwrap();
+    assert!(!text.contains("beta"), "{text}");
+}
+
 #[test]
 fn reconcile_reports_exclude_failures_as_warnings() {
     let fx = Fixture::with_git("/nonexistent/skillmod-test-git");

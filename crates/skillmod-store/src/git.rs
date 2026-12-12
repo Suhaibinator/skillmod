@@ -60,6 +60,15 @@ use crate::version::{CommitId, ResolvedVersion, Timestamp, Version, VersionQuery
 /// Private ref tracking the remote's `HEAD` in a mirror.
 const REMOTE_HEAD_REF: &str = "refs/skillmod/origin-head";
 
+/// `$GIT_DIR/info/attributes` of every mirror. It takes precedence over the
+/// archived tree's `.gitattributes` and the user's `core.attributesFile`, so
+/// `git archive` emits the committed bytes: no `export-subst` (which expands
+/// ref names that change as the mirror's refs change), no `export-ignore`,
+/// no filter drivers (Git LFS installs one globally, and its smudge filter
+/// uses the network), and no end-of-line, `ident` or encoding conversion.
+const MIRROR_ATTRIBUTES: &str = "# Written by skillmod: snapshots are the committed bytes.\n\
+    * -export-subst -export-ignore -filter -text -eol -ident -working-tree-encoding\n";
+
 /// A validated Git source location.
 ///
 /// Accepted forms:
@@ -415,6 +424,18 @@ pub(crate) fn classify_failure(stderr: &str) -> GitFailure {
     {
         return GitFailure::RepositoryNotFound;
     }
+    // The host answered with a redirect (a renamed or transferred
+    // repository; redirects are never followed) or a client error other
+    // than the ones classified above: the host was reached, so this is not
+    // a network failure. Proxy authentication (407) and request timeouts
+    // (408) remain connectivity problems.
+    if let Some(code) = http_status(&text)
+        && (300..500).contains(&code)
+        && code != 407
+        && code != 408
+    {
+        return GitFailure::Other;
+    }
     if any(&[
         "could not resolve host",
         "could not resolve hostname",
@@ -460,6 +481,21 @@ pub(crate) fn classify_failure(stderr: &str) -> GitFailure {
         return GitFailure::Network;
     }
     GitFailure::Other
+}
+
+/// The HTTP status in curl's `The requested URL returned error: NNN`.
+fn http_status(text: &str) -> Option<u16> {
+    const NEEDLE: &str = "returned error: ";
+    let start = text.find(NEEDLE)? + NEEDLE.len();
+    let digits: String = text[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.len() == 3 {
+        digits.parse().ok()
+    } else {
+        None
+    }
 }
 
 impl fmt::Display for GitUrl {
@@ -700,16 +736,24 @@ impl GitSource {
             });
         }
         std::fs::create_dir_all(vcs).map_err(|e| StoreError::io(vcs, e))?;
-        let _lock = MirrorLock::acquire(&mirror)?;
+        let _lock = MirrorLock::acquire(&mirror, task)?;
         if mirror.is_dir() {
             if self.refreshed.load(Ordering::SeqCst) {
                 return Ok(mirror);
             }
+            remove_stale_git_locks(&mirror);
             task.report(StoreProgress::Fetching {
                 url: self.url.redacted(),
             });
             let head_spec = format!("+HEAD:{REMOTE_HEAD_REF}");
             let args = [
+                // Automatic maintenance after the fetch runs in the
+                // foreground, under the mirror lock (see
+                // `remove_stale_git_locks`).
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.autoDetach=false",
                 "fetch",
                 "--quiet",
                 "--prune",
@@ -748,7 +792,17 @@ impl GitSource {
         task.report(StoreProgress::Cloning {
             url: self.url.redacted(),
         });
-        let staging = vcs.join(format!(".git-clone-{}", crate::fsutil::unique_suffix()));
+        // Staging directories are named after the mirror, so one left by a
+        // killed clone is removed by the next clone (under the same lock).
+        let staging_prefix = format!(
+            ".{}-clone-",
+            mirror.file_name().unwrap_or_default().to_string_lossy()
+        );
+        remove_abandoned_clones(vcs, &staging_prefix);
+        let staging = vcs.join(format!(
+            "{staging_prefix}{}",
+            crate::fsutil::unique_suffix()
+        ));
         let staging_str = staging.to_string_lossy().into_owned();
         let cloned = (|| -> Result<()> {
             self.exec_ok(
@@ -1241,6 +1295,7 @@ impl GitSource {
         task: &TaskContext,
     ) -> Result<Vec<SnapshotFile>> {
         task.check()?;
+        neutralize_attributes(mirror)?;
         let mut command = self.command();
         command
             .arg("-C")
@@ -1454,13 +1509,28 @@ fn read_tar<R: Read>(
     Ok(files)
 }
 
+/// Writes [`MIRROR_ATTRIBUTES`] to the mirror unless already there (mirrors
+/// cloned by older versions lack it).
+fn neutralize_attributes(mirror: &Path) -> Result<()> {
+    let path = mirror.join("info").join("attributes");
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes == MIRROR_ATTRIBUTES.as_bytes() => Ok(()),
+        Ok(_) => crate::fsutil::atomic_write(&path, MIRROR_ATTRIBUTES.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::fsutil::atomic_write(&path, MIRROR_ATTRIBUTES.as_bytes())
+        }
+        Err(e) => Err(StoreError::io(&path, e)),
+    }
+}
+
 /// Cross-process lock on one mirror (`<mirror>.lock`).
 struct MirrorLock {
     _file: std::fs::File,
 }
 
 impl MirrorLock {
-    fn acquire(mirror: &Path) -> Result<MirrorLock> {
+    /// Waits for the lock; cancelling `task` stops waiting.
+    fn acquire(mirror: &Path, task: &TaskContext) -> Result<MirrorLock> {
         let mut name = mirror.as_os_str().to_owned();
         name.push(".lock");
         let path = PathBuf::from(name);
@@ -1471,9 +1541,52 @@ impl MirrorLock {
             .write(true)
             .open(&path)
             .map_err(|e| StoreError::io(&path, e))?;
-        file.lock().map_err(|e| StoreError::io(&path, e))?;
+        crate::fsutil::lock_file(&file, false, &path, task)?;
         Ok(MirrorLock { _file: file })
     }
+}
+
+/// Removes clone staging directories named `<prefix>*` in `vcs`. Only
+/// called while holding the lock of the mirror they belong to.
+fn remove_abandoned_clones(vcs: &Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(vcs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = crate::fsutil::remove_tree(&entry.path());
+        }
+    }
+}
+
+/// Removes the lock files Git leaves in a mirror when it is killed while
+/// updating refs (cancellation, a crash, power loss): `refs/**/*.lock` and
+/// top-level ones such as `packed-refs.lock`. Left in place, every later
+/// fetch fails with "cannot lock ref". Only called while holding the
+/// [`MirrorLock`]; every Git command that writes refs in a mirror runs under
+/// it (with automatic maintenance kept in the foreground), so no live Git
+/// process owns them.
+fn remove_stale_git_locks(mirror: &Path) {
+    fn walk(dir: &Path, recurse: bool) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if recurse {
+                    walk(&path, true);
+                }
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "lock") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    walk(mirror, false);
+    walk(&mirror.join("refs"), true);
 }
 
 fn simple_git(program: &Path, dir: Option<&Path>, args: &[&str]) -> Result<Output> {
@@ -1746,6 +1859,25 @@ mod tests {
             ),
             (
                 "fatal: unable to access 'https://h/x/': The requested URL returned error: 502",
+                Network,
+            ),
+            // The host answered: a redirect (renamed or transferred
+            // repository; redirects are never followed) or another client
+            // error is not a connectivity problem.
+            (
+                "fatal: unable to access 'https://h/old/x.git/': The requested URL returned error: 301",
+                Other,
+            ),
+            (
+                "fatal: unable to access 'https://h/x/': The requested URL returned error: 308",
+                Other,
+            ),
+            (
+                "fatal: unable to access 'https://h/x/': The requested URL returned error: 410",
+                Other,
+            ),
+            (
+                "fatal: unable to access 'https://h/x/': The requested URL returned error: 407",
                 Network,
             ),
             ("fatal: bad object deadbeef", Other),

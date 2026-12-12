@@ -242,6 +242,21 @@ pub fn write(path: &Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
+/// `value` as skill.mod writes it: a double-quoted string with `\` and
+/// `"` escaped, so a Windows path's backslashes come out doubled.
+pub fn quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if c == '\\' || c == '"' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 pub fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
@@ -310,7 +325,12 @@ impl SourceRepo {
 /// The Go tests' fixture: `odd/layout/SKILL.md` named `upstream-name`,
 /// tagged `v1.0.0`.
 pub fn tagged_source(sandbox: &Sandbox) -> SourceRepo {
-    let source = SourceRepo::new(sandbox, "source");
+    tagged_source_in(sandbox, "source")
+}
+
+/// [`tagged_source`] at `<sandbox>/<name>`.
+pub fn tagged_source_in(sandbox: &Sandbox, name: &str) -> SourceRepo {
+    let source = SourceRepo::new(sandbox, name);
     source.skill(
         "odd/layout",
         "upstream-name",

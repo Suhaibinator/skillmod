@@ -110,6 +110,21 @@ fn one() -> f32 {
     1.0
 }
 
+/// The text sizes (§12.2: 85, 100, 115, 130, 150%).
+pub const TEXT_SCALE_STEPS: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
+
+/// The step nearest to `scale` (100% for a value that isn't a number), so a
+/// hand-edited or damaged ui.json can't make text invisible or huge.
+pub fn snap_text_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return 1.0;
+    }
+    TEXT_SCALE_STEPS
+        .into_iter()
+        .min_by(|a, b| (a - scale).abs().total_cmp(&(b - scale).abs()))
+        .unwrap_or(1.0)
+}
+
 /// Key for a workspace's preferences.
 pub fn ws_key(root: Option<&Path>) -> String {
     match root {
@@ -145,6 +160,7 @@ impl Prefs {
         }
         prefs.inspector_width = None;
         prefs.layout = prefs.layout.sanitized();
+        prefs.text_scale = snap_text_scale(prefs.text_scale);
         prefs
     }
 

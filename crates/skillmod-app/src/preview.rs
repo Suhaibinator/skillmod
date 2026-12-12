@@ -373,7 +373,7 @@ impl SkillmodApp {
         let now = cx.background_executor().now();
         let generation = {
             let ws = self.ws_mut(&root).expect("workspace");
-            ws.load_gen += 1;
+            ws.preview_gen += 1;
             let state = PreviewState {
                 prev_scope: ws.filter.scope,
                 prev_selected: ws.selected.clone(),
@@ -381,7 +381,7 @@ impl SkillmodApp {
                 downloading: None,
                 download_errors: BTreeMap::new(),
                 started: now,
-                generation: ws.load_gen,
+                generation: ws.preview_gen,
                 cancel: None,
             };
             let g = state.generation;
@@ -588,8 +588,8 @@ impl SkillmodApp {
         let root = self.selected.clone();
         let Some(ws) = self.ws_mut(&root) else { return };
         let Some(p) = ws.preview.as_mut() else { return };
-        ws.load_gen += 1;
-        p.generation = ws.load_gen;
+        ws.preview_gen += 1;
+        p.generation = ws.preview_gen;
         p.load = PreviewLoad::Loading;
         let g = p.generation;
         self.compute_preview(&root, g, true, cx);
@@ -610,7 +610,7 @@ impl SkillmodApp {
         if let Some(c) = &p.cancel {
             c.cancel();
         }
-        ws.load_gen += 1;
+        ws.preview_gen += 1;
         ws.filter.scope = p.prev_scope;
         ws.selected = p.prev_selected.clone();
         let exists = {

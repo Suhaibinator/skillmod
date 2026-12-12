@@ -900,7 +900,9 @@ fn sync_places_other_sources_when_one_fails_and_get_changes_a_url() {
     );
 
     // Same version from a clone: the URL changes, the content is proven.
-    let fork = sb.dir("fork");
+    // The backslash (a separator on Windows, a plain character on Unix)
+    // makes skill.mod escape the path on every platform.
+    let fork = sb.dir(r"fork\copy");
     git(
         &sb,
         &sb.dir(""),
@@ -916,5 +918,44 @@ fn sync_places_other_sources_when_one_fails_and_get_changes_a_url() {
         ],
     );
     assert!(out.contains("changed the Git URL"), "{out}");
-    assert!(read(&consumer.join("skill.mod")).contains(&*fork.to_string_lossy()));
+    let manifest = read(&consumer.join("skill.mod"));
+    assert!(
+        manifest.contains(&format!("from git {}", quoted(&fork.to_string_lossy()))),
+        "{manifest}"
+    );
+}
+
+/// Two processes syncing one repository at once (the app's auto-sync and a
+/// terminal `skillmod sync`, say) must not mistake each other's new links
+/// for unmanaged content.
+#[test]
+fn concurrent_syncs_of_one_repository_both_succeed() {
+    let sb = Sandbox::new();
+    let source = tools_repo(&sb);
+    let consumer = consumer_with_review(&sb, &source);
+    sb.ok(&consumer, &["map", TOOLS, "skills/lint"]);
+    sb.ok(&consumer, &["download"]);
+    let local = consumer.join("skill.local.mod");
+    for round in 0..40 {
+        // Take both links away, then let two syncs race to put them back.
+        write(&local, "skillmod 1\n\ndisable review\ndisable lint\n");
+        sb.ok(&consumer, &["sync"]);
+        assert!(!consumer.join(".claude/skills/review").exists());
+        std::fs::remove_file(&local).unwrap();
+        let outputs: Vec<_> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| sb.run(&consumer, &["sync"])))
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for out in outputs {
+            assert!(
+                out.status.success(),
+                "round {round}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(is_link(&consumer.join(".claude/skills/review")));
+        assert!(is_link(&consumer.join(".claude/skills/lint")));
+    }
 }

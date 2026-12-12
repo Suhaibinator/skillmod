@@ -71,11 +71,16 @@ fn parse_handles_bom_crlf_and_preserves_extra_fields_in_order() {
 }
 
 #[test]
-fn parse_trims_name_and_description() {
-    let doc = SkillDoc::parse("---\nname: '  review '\ndescription: |\n  Multi\n  line\n---\n");
+fn parse_trims_description_but_not_name() {
+    let doc = SkillDoc::parse("---\nname: review\ndescription: |\n  Multi\n  line\n---\n");
     assert!(doc.is_valid(), "{:?}", doc.violations);
     assert_eq!(doc.name.as_deref(), Some("review"));
     assert_eq!(doc.description.as_deref(), Some("Multi\nline"));
+    // Quoted blanks are part of the name agents read, which breaks the
+    // specification's character rule.
+    let doc = SkillDoc::parse("---\nname: '  review '\ndescription: d\n---\n");
+    assert_eq!(doc.violations, [SpecViolation::NameInvalidCharacters]);
+    assert_eq!(doc.name.as_deref(), Some("  review "));
 }
 
 #[test]
@@ -327,6 +332,32 @@ fn validate_mapping_dir_reports_missing_and_invalid_skills() {
         ),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn validate_mapping_dir_requires_the_exact_on_disk_spelling() {
+    // On a case-insensitive file system "CRLF" opens "crlf", but the
+    // manifest would not resolve on a case-sensitive one.
+    let tmp = Tmp::new();
+    write_skill(&tmp.join("skills"), "crlf", "d");
+    validate_mapping_dir(&tmp.path, "skills/crlf").unwrap();
+    for dir in ["skills/CRLF", "Skills/crlf"] {
+        assert!(validate_mapping_dir(&tmp.path, dir).is_err(), "{dir}");
+    }
+}
+
+#[test]
+fn quoted_name_with_surrounding_whitespace_is_invalid() {
+    let doc = SkillDoc::parse("---\nname: \" quoted\"\ndescription: d\n---\n");
+    assert!(
+        doc.violations
+            .contains(&SpecViolation::NameInvalidCharacters),
+        "{doc:?}"
+    );
+    // A plain scalar's trailing blanks are not part of the YAML value.
+    let doc = SkillDoc::parse("---\nname: plain   \ndescription: d\n---\n");
+    assert!(doc.is_valid(), "{doc:?}");
+    assert_eq!(doc.name.as_deref(), Some("plain"));
 }
 
 #[cfg(unix)]

@@ -156,6 +156,8 @@ pub enum HookChange {
     Appended,
     /// Already as requested.
     Unchanged,
+    /// Already had skillmod's block; made it executable again so Git runs it.
+    MadeExecutable,
     /// Removed skillmod's block, leaving other content.
     BlockRemoved,
     /// Deleted a hook file that contained only skillmod's block.
@@ -189,58 +191,40 @@ impl Workspace {
         let root = self.root().ok_or(CoreError::NoRepository)?.to_path_buf();
         let _guard = self.skillmod().lock_key(&root);
         let dir = hooks_dir(self.skillmod().git_program(), &root)?;
-        let mut hooks = Vec::new();
+        // Plan every hook before changing any, so a hook skillmod refuses to
+        // edit leaves the others untouched too.
+        let mut plans = Vec::new();
         for name in HOOK_NAMES {
             let path = dir.join(name);
-            let existing = match std::fs::read(&path) {
-                Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
-                    CoreError::InvalidRequest(format!(
-                        "{} is not a text file; edit it by hand",
-                        path.display()
-                    ))
-                })?),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(util::io_err(&path, e)),
-            };
-            let change = match (action, existing) {
-                (HooksAction::Install, None) => {
-                    let text = format!("#!/bin/sh\n{}", hook_block());
+            let plan = plan_hook(action, &path)?;
+            plans.push((name, path, plan));
+        }
+        let mut hooks = Vec::new();
+        for (name, path, plan) in plans {
+            let change = match plan {
+                Plan::Unchanged => HookChange::Unchanged,
+                Plan::MakeExecutable => {
+                    make_executable(&path)?;
+                    HookChange::MadeExecutable
+                }
+                Plan::Create(text) => {
                     util::atomic_write(&path, text.as_bytes())?;
                     make_executable(&path)?;
                     HookChange::Created
                 }
-                (HooksAction::Install, Some(text)) => {
-                    if find_block(&text).is_some() {
-                        HookChange::Unchanged
-                    } else {
-                        let mut new = text.clone();
-                        if !new.is_empty() && !new.ends_with('\n') {
-                            // Remembered in the marker, so removing the
-                            // block takes this newline away again.
-                            new.push('\n');
-                            new.push_str(&block_with(HOOK_BEGIN_NEWLINE_ADDED));
-                        } else {
-                            new.push_str(&hook_block());
-                        }
-                        write_preserving_mode(&path, &new)?;
-                        make_executable(&path)?;
-                        HookChange::Appended
-                    }
+                Plan::Append(text) => {
+                    write_preserving_mode(&path, &text)?;
+                    make_executable(&path)?;
+                    HookChange::Appended
                 }
-                (HooksAction::Remove, None) => HookChange::Unchanged,
-                (HooksAction::Remove, Some(text)) => match find_block(&text) {
-                    None => HookChange::Unchanged,
-                    Some((start, end)) => {
-                        let rest = format!("{}{}", &text[..start], &text[end..]);
-                        if only_shebang(&rest) {
-                            std::fs::remove_file(&path).map_err(|e| util::io_err(&path, e))?;
-                            HookChange::Deleted
-                        } else {
-                            write_preserving_mode(&path, &rest)?;
-                            HookChange::BlockRemoved
-                        }
-                    }
-                },
+                Plan::RemoveBlock { target, text } => {
+                    write_preserving_mode(&target, &text)?;
+                    HookChange::BlockRemoved
+                }
+                Plan::Delete => {
+                    std::fs::remove_file(&path).map_err(|e| util::io_err(&path, e))?;
+                    HookChange::Deleted
+                }
             };
             hooks.push(HookState {
                 name: (*name).to_owned(),
@@ -250,6 +234,172 @@ impl Workspace {
         }
         Ok(HooksReport { hooks })
     }
+}
+
+/// What [`Workspace::hooks`] will do to one hook.
+enum Plan {
+    Unchanged,
+    MakeExecutable,
+    Create(String),
+    Append(String),
+    /// Write `text` (the hook without skillmod's block) to `target`: the
+    /// hook itself, or the file a symlinked hook points at.
+    RemoveBlock {
+        target: PathBuf,
+        text: String,
+    },
+    Delete,
+}
+
+fn plan_hook(action: HooksAction, path: &Path) -> Result<Plan> {
+    let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+            CoreError::InvalidRequest(format!(
+                "{} is not a text file; edit it by hand",
+                path.display()
+            ))
+        })?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(util::io_err(path, e)),
+    };
+    Ok(match (action, existing) {
+        (HooksAction::Install, Some(text)) if find_block(&text).is_some() => {
+            if is_executable(path) {
+                Plan::Unchanged
+            } else {
+                Plan::MakeExecutable
+            }
+        }
+        (HooksAction::Install, _) if linked => {
+            // Writing would either replace the link with a copy (cutting it
+            // off from the script it points at) or edit a file outside the
+            // hooks folder, often a tracked script teammates share.
+            let target = std::fs::read_link(path).unwrap_or_default();
+            return Err(CoreError::InvalidRequest(format!(
+                "{} is a link to {}; skillmod won't edit a hook outside the hooks folder. \
+                 Add `skillmod sync` to that script yourself",
+                path.display(),
+                target.display()
+            )));
+        }
+        (HooksAction::Install, None) => Plan::Create(format!("#!/bin/sh\n{}", hook_block())),
+        (HooksAction::Install, Some(text)) => {
+            if let Some(interpreter) = foreign_interpreter(&text) {
+                return Err(CoreError::InvalidRequest(format!(
+                    "{} runs with {interpreter}, not a POSIX shell, so skillmod can't add its \
+                     shell lines to it. Add `skillmod sync` to it yourself",
+                    path.display()
+                )));
+            }
+            Plan::Append(with_block(&text))
+        }
+        (HooksAction::Remove, None) => Plan::Unchanged,
+        (HooksAction::Remove, Some(text)) => match find_block(&text) {
+            None => Plan::Unchanged,
+            Some((start, end)) => {
+                let rest = format!("{}{}", &text[..start], &text[end..]);
+                if linked {
+                    // Edit the script the link points at; the link stays.
+                    let target = std::fs::canonicalize(path).map_err(|e| util::io_err(path, e))?;
+                    Plan::RemoveBlock { target, text: rest }
+                } else if only_shebang(&rest) {
+                    Plan::Delete
+                } else {
+                    Plan::RemoveBlock {
+                        target: path.to_path_buf(),
+                        text: rest,
+                    }
+                }
+            }
+        },
+    })
+}
+
+/// `text` with skillmod's block added: at the end, or just before a final
+/// line that ends the script (`exec cmd ...` or `exit`), which would
+/// otherwise keep the block from ever running.
+fn with_block(text: &str) -> String {
+    if let Some(at) = final_exit(text) {
+        return format!("{}{}{}", &text[..at], hook_block(), &text[at..]);
+    }
+    let mut new = text.to_owned();
+    if !new.is_empty() && !new.ends_with('\n') {
+        // Remembered in the marker, so removing the block takes this
+        // newline away again.
+        new.push('\n');
+        new.push_str(&block_with(HOOK_BEGIN_NEWLINE_ADDED));
+    } else {
+        new.push_str(&hook_block());
+    }
+    new
+}
+
+/// Byte offset of the hook's last command line if it ends the script.
+fn final_exit(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut last = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            last = Some((offset, trimmed));
+        }
+        offset += line.len();
+    }
+    let (at, line) = last?;
+    ends_script(line).then_some(at)
+}
+
+/// True for `exit [n]` and for `exec` running a command (not `exec` that
+/// only redirects, such as `exec 2>&1`, which the shell survives).
+fn ends_script(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    match words.next() {
+        Some(w) if w == "exit" || w.starts_with("exit;") => true,
+        Some("exec") => {
+            while let Some(word) = words.next() {
+                let op = word.trim_start_matches(|c: char| c.is_ascii_digit());
+                if !(op.starts_with('<') || op.starts_with('>')) {
+                    return true;
+                }
+                // `3> file`: the operator's operand is the next word.
+                if op.trim_end_matches(['<', '>', '&', '|', '-']).is_empty() {
+                    words.next();
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Shells that run skillmod's block (POSIX `sh` syntax).
+const SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "pdksh", "oksh", "ash", "yash", "posh",
+];
+
+/// The interpreter a hook's shebang names, when it isn't a POSIX shell
+/// (Python, Node, Perl, ...). A hook without a shebang runs with `sh`.
+fn foreign_interpreter(text: &str) -> Option<String> {
+    let first = text.lines().next()?;
+    let mut words = first.strip_prefix("#!")?.split_whitespace();
+    let base = |w: &str| {
+        let name = w.rsplit(['/', '\\']).next().unwrap_or(w);
+        let lower = name.to_ascii_lowercase();
+        match lower.strip_suffix(".exe") {
+            Some(stem) => stem.to_owned(),
+            None => lower,
+        }
+    };
+    let mut name = base(words.next()?);
+    if name == "env" {
+        // `env [-S] [VAR=value]... program`
+        name = base(words.find(|w| !w.starts_with('-') && !w.contains('='))?);
+    }
+    if name == "busybox" {
+        name = base(words.next()?);
+    }
+    (!SHELLS.contains(&name.as_str())).then_some(name)
 }
 
 /// One hook as it is on disk.
@@ -289,7 +439,8 @@ pub struct HooksStatus {
     /// Overall state.
     pub state: HooksState,
     /// True if any hook holds content skillmod didn't write. Installing
-    /// adds skillmod's block after it; removing leaves it in place.
+    /// adds skillmod's block after it (before a final `exec`/`exit`);
+    /// removing leaves it in place.
     pub foreign: bool,
     /// The hooks directory Git uses for this repository.
     pub dir: PathBuf,
@@ -378,6 +529,58 @@ mod tests {
         assert!(only_shebang("#!/bin/sh\n\n"));
         assert!(!only_shebang("#!/bin/sh\necho hi\n"));
         assert!(hook_block().contains("  skillmod sync ||"));
+    }
+
+    #[test]
+    fn only_lines_that_end_the_script_move_the_block() {
+        for line in [
+            "exit",
+            "exit 0",
+            "exit; # done",
+            "exec git lfs post-merge \"$@\"",
+            "exec 3> log cmd",
+            "exec >&2 cmd",
+        ] {
+            assert!(ends_script(line), "{line}");
+        }
+        for line in [
+            "exec",
+            "exec 2>&1",
+            "exec 3> log",
+            "exec >/dev/null 2>&1",
+            "exiting",
+            "fi",
+        ] {
+            assert!(!ends_script(line), "{line}");
+        }
+        let text = "#!/bin/sh\nexec foo\n# trailing comment\n\n";
+        assert_eq!(final_exit(text), Some("#!/bin/sh\n".len()));
+        assert_eq!(final_exit("#!/bin/sh\nexec foo\necho after\n"), None);
+    }
+
+    #[test]
+    fn shebangs_name_the_interpreter() {
+        for shell in [
+            "#!/bin/sh",
+            "#! /bin/bash -e",
+            "#!/usr/bin/env zsh",
+            "#!/usr/bin/env -S bash -eu",
+            "#!/bin/busybox sh",
+            "#!C:/Git/bin/bash.exe",
+            "echo no shebang",
+            "",
+        ] {
+            assert_eq!(foreign_interpreter(shell), None, "{shell}");
+        }
+        assert_eq!(
+            foreign_interpreter("#!/usr/bin/env python3\nprint()\n").as_deref(),
+            Some("python3")
+        );
+        assert_eq!(
+            foreign_interpreter("#!/usr/bin/node").as_deref(),
+            Some("node")
+        );
+        assert_eq!(foreign_interpreter("#!/bin/fish").as_deref(), Some("fish"));
     }
 
     #[test]
