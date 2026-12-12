@@ -6,11 +6,17 @@ mod support;
 
 use support::*;
 
+/// A source directory name with a backslash: on Windows it nests, as every
+/// absolute path there has backslashes; on Unix it is one name with a
+/// literal backslash. Either way skill.mod must quote it, and `\U` would
+/// be a bad escape if a test wrote it into skill.mod unquoted.
+const BACKSLASHED: &str = r"sources\Upstream";
+
 /// `TestInitAndGitMappingLifecycle`.
 #[test]
 fn init_and_git_mapping_lifecycle() {
     let sb = Sandbox::new();
-    let source = tagged_source(&sb);
+    let source = tagged_source_in(&sb, BACKSLASHED);
     let consumer = sb.dir("consumer");
 
     sb.ok(&consumer, &["init", "github.com/acme/app"]);
@@ -36,8 +42,8 @@ fn init_and_git_mapping_lifecycle() {
     let manifest = read(&consumer.join("skill.mod"));
     assert!(
         manifest.contains(&format!(
-            "repo example.com/acme/arbitrary v1.0.0 from git \"{}\"",
-            source.url()
+            "repo example.com/acme/arbitrary v1.0.0 from git {}",
+            quoted(&source.url())
         )),
         "{manifest}"
     );
@@ -154,7 +160,7 @@ fn committed_mapping_cannot_use_user_repository() {
 #[test]
 fn frozen_checks_only_the_owning_layer_sum() {
     let sb = Sandbox::new();
-    let source = tagged_source(&sb);
+    let source = tagged_source_in(&sb, BACKSLASHED);
     let consumer = sb.dir("consumer");
     sb.ok(&consumer, &["init", "example.com/acme/app"]);
     sb.ok(
@@ -172,8 +178,8 @@ fn frozen_checks_only_the_owning_layer_sum() {
     // The committed layer now declares the same repository without a sum.
     // The user layer's valid checksum must not satisfy frozen mode for it.
     let manifest = format!(
-        "module example.com/acme/app\nskillmod 1\n\nrepo example.com/acme/owned v1.0.0 from git \"{}\"\n",
-        source.url()
+        "module example.com/acme/app\nskillmod 1\n\nrepo example.com/acme/owned v1.0.0 from git {}\n",
+        quoted(&source.url())
     );
     write(&consumer.join("skill.mod"), &manifest);
     let (_, _, stderr) = sb.fail(&consumer, &["download", "--frozen"]);
@@ -367,7 +373,7 @@ fn user_scoped_edit_works_outside_project() {
 #[test]
 fn get_local_inherits_committed_git_source() {
     let sb = Sandbox::new();
-    let source = SourceRepo::new(&sb, "source");
+    let source = SourceRepo::new(&sb, BACKSLASHED);
     source.file("README.md", "v1\n");
     source.commit(&sb, "v1");
     source.tag(&sb, "v1.0.0");
@@ -379,8 +385,8 @@ fn get_local_inherits_committed_git_source() {
     write(
         &consumer.join("skill.mod"),
         &format!(
-            "module example.com/acme/app\nskillmod 1\n\nrepo example.com/acme/tools v1.0.0 from git \"{}\"\n",
-            source.url()
+            "module example.com/acme/app\nskillmod 1\n\nrepo example.com/acme/tools v1.0.0 from git {}\n",
+            quoted(&source.url())
         ),
     );
     sb.ok(
@@ -390,8 +396,8 @@ fn get_local_inherits_committed_git_source() {
     let local = read(&consumer.join("skill.local.mod"));
     assert!(
         local.contains(&format!(
-            "repo example.com/acme/tools v1.1.0 from git \"{}\"",
-            source.url()
+            "repo example.com/acme/tools v1.1.0 from git {}",
+            quoted(&source.url())
         )),
         "{local}"
     );

@@ -598,6 +598,9 @@ pub struct ChangeVersionSheet {
     pub open_file: Option<String>,
     /// Change Git URL (§8.8); `None` for Change version.
     pub change_url: Option<ChangeUrlFields>,
+    /// The running review's cancel token: a new pick cancels it, so a
+    /// slower result for an earlier pick never replaces the current one.
+    pub review_cancel: Option<CancelToken>,
 }
 
 /// The parts of the Change version sheet only Change Git URL has (§8.8).
@@ -786,6 +789,13 @@ pub fn review_text(
 }
 
 impl ChangeVersionSheet {
+    /// Cancels the running review, if any (its result is dropped).
+    pub fn cancel_review(&mut self) {
+        if let Some(c) = self.review_cancel.take() {
+            c.cancel();
+        }
+    }
+
     /// What the switch writes, per file (§8.4 file summary).
     pub fn files_summary(&self) -> Vec<(String, String)> {
         let Some(chosen) = self.chosen() else {
@@ -1699,6 +1709,7 @@ impl Sheet {
                     c.conflict = None;
                     s.versions = Load::Idle;
                     s.version = None;
+                    s.cancel_review();
                     s.review = Load::Idle;
                     s.expanded.clear();
                     s.open_file = None;
@@ -2127,6 +2138,9 @@ impl SkillmodApp {
         ));
         s.version = None;
         s.skills = Load::Idle;
+        if let Some(c) = s.cancel.take() {
+            c.cancel();
+        }
         let task = Task::new();
         s.cancel = Some(task.cancel_token());
         self.sheet_job_task(
@@ -2242,6 +2256,10 @@ impl SkillmodApp {
             format::short_source(&identity),
             format::version_str(&choice.query)
         ));
+        // A slower scan for an earlier pick never replaces this one's.
+        if let Some(c) = s.cancel.take() {
+            c.cancel();
+        }
         let task = Task::new();
         s.cancel = Some(task.cancel_token());
         self.sheet_job_task(
@@ -2835,6 +2853,7 @@ impl SkillmodApp {
             expanded: BTreeSet::new(),
             open_file: None,
             change_url: None,
+            review_cancel: None,
         };
         self.open_with_base(Sheet::new(SheetKind::ChangeVersion(Box::new(sheet))), root);
         let Some(workspace) = self.ws(root).and_then(|w| w.workspace.clone()) else {
@@ -2923,6 +2942,7 @@ impl SkillmodApp {
         s.version = Some(index);
         s.expanded.clear();
         s.open_file = None;
+        s.cancel_review();
         let Some(choice) = s.chosen().cloned() else {
             return;
         };
@@ -2970,7 +2990,16 @@ impl SkillmodApp {
         let Some(workspace) = self.ws(&root).and_then(|w| w.workspace.clone()) else {
             return;
         };
-        self.sheet_job(
+        let task = Task::new();
+        if let Some(Sheet {
+            kind: SheetKind::ChangeVersion(s),
+            ..
+        }) = self.sheet.as_mut()
+        {
+            s.review_cancel = Some(task.cancel_token());
+        }
+        self.sheet_job_task(
+            task,
             move |task| {
                 let r = RepoPath::new(&repo).map_err(|e| e.to_string())?;
                 let to = VersionQuery::parse(&choice.query).map_err(|e| e.to_string())?;
@@ -3011,6 +3040,7 @@ impl SkillmodApp {
             },
             |sheet, result| {
                 if let SheetKind::ChangeVersion(s) = &mut sheet.kind {
+                    s.review_cancel = None;
                     s.review = match result {
                         Ok((d, uncompared)) => {
                             if let Some(c) = s.change_url.as_mut() {
@@ -3159,6 +3189,7 @@ impl SkillmodApp {
             url: decl.map(|(_, u)| u),
             expanded: BTreeSet::new(),
             open_file: None,
+            review_cancel: None,
             change_url: Some(ChangeUrlFields {
                 typed: typed.clone(),
                 local_folder: data
@@ -3233,6 +3264,7 @@ impl SkillmodApp {
         let host = crate::gitcopy::url_parts(&url).host;
         s.versions = Load::Busy(format!("Looking up versions at {host}…"));
         s.version = None;
+        s.cancel_review();
         s.review = Load::Idle;
         let repo = s.repo.clone();
         let current_version = s.current.clone();
@@ -3888,14 +3920,65 @@ impl SkillmodApp {
         {
             return;
         }
-        *busy = true;
         let root = t.root.clone();
+        // Core's trust records whatever skill.mod declares now; record only
+        // the version (and URL) this sheet reviewed. If skill.mod moved on,
+        // review again instead (§9.5: the user has seen that source's URL,
+        // version, commit, and skills).
+        if self.refresh_trust_sheet(&root, cx) {
+            return;
+        }
+        let Some(Sheet {
+            kind: SheetKind::Trust(t),
+            busy,
+            ..
+        }) = self.sheet.as_mut()
+        else {
+            return;
+        };
+        *busy = true;
         let intent = Intent::Trust {
             repo: t.repo.clone(),
             version: t.version.clone(),
             layer: Layer::Repository,
         };
         self.run_intent(&root, intent, cx);
+    }
+
+    /// If the open Trust sheet no longer matches what the team's skill.mod
+    /// declares for its source (as last loaded), opens it again for the
+    /// declared version, or closes it when the source is gone. Returns true
+    /// if the sheet changed.
+    pub fn refresh_trust_sheet(&mut self, root: &Root, cx: &mut Context<Self>) -> bool {
+        let Some(Sheet {
+            kind: SheetKind::Trust(t),
+            ..
+        }) = self.sheet.as_ref()
+        else {
+            return false;
+        };
+        if &t.root != root {
+            return false;
+        }
+        let repo = t.repo.clone();
+        let reviewed = (t.version.clone(), t.url.clone());
+        let Some(data) = self.ws(root).and_then(|w| w.data.clone()) else {
+            return false;
+        };
+        match data.manifests.repos.get(&(Layer::Repository, repo.clone())) {
+            Some((version, url)) if (format::version_str(version), url.clone()) == reviewed => {
+                false
+            }
+            Some(_) => {
+                self.open_trust(root, repo, cx);
+                true
+            }
+            None => {
+                self.close_sheet();
+                cx.notify();
+                true
+            }
+        }
     }
 
     /// `Check for Updates` (dry-run update over every layer).

@@ -13,6 +13,14 @@
 //! /.claude/skills/review
 //! # END skillmod
 //! ```
+//!
+//! Git matches `info/exclude` patterns against the work-tree root, and all
+//! linked worktrees share the common directory's file. A skillmod root below
+//! the work-tree root, or in a linked worktree, therefore gets its own block
+//! labeled with its path (`# BEGIN skillmod /abs/root` ... `# END skillmod
+//! /abs/root`) whose entries are anchored at the work-tree root, so roots
+//! sharing one file never overwrite each other's entries. A labeled block
+//! whose root no longer exists is dropped on the next write.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -94,38 +102,92 @@ pub fn exclude_path(git_program: &Path, repo_root: &Path) -> Result<Option<PathB
 /// separator skillmod added); everything else outside the block is kept
 /// byte-for-byte, including line endings. An empty `entries` removes the
 /// block. If the file has no block and `entries` is empty, `existing` is
-/// returned unchanged. An unterminated block's begin marker is dropped but
-/// the lines after it are kept, since they may be the user's.
+/// returned unchanged, as it is when the block already holds exactly
+/// `entries`. An unterminated block's begin marker is dropped but the lines
+/// after it are kept, since they may be the user's.
+///
+/// Labeled blocks (`# BEGIN skillmod <root>`, written for skillmod roots
+/// below the work-tree root and for linked worktrees, which share one
+/// exclude file) are kept.
 pub fn render(existing: &str, entries: &[String]) -> String {
+    render_labeled(existing, None, entries, &|_| false)
+}
+
+/// [`render`] for the block labeled `label` (`None` is the unlabeled block,
+/// which also replaces the Go implementation's block). Other labeled blocks
+/// are kept unless `stale(label)` says their root is gone.
+pub fn render_labeled(
+    existing: &str,
+    label: Option<&str>,
+    entries: &[String],
+    stale: &dyn Fn(&str) -> bool,
+) -> String {
     let entries = normalize_entries(entries);
+    let begin_line = begin_marker(label);
 
     // Split keeping terminators so untouched lines stay byte-identical.
     let lines: Vec<&str> = existing.split_inclusive('\n').collect();
     let bare = |line: &str| line.trim_end_matches(['\n', '\r']).to_owned();
     let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut found_block = false;
+    // Blocks of ours removed: (terminated, legacy, body lines).
+    let mut removed: Vec<(bool, bool, Vec<String>)> = Vec::new();
+    let mut dropped_stale = false;
     let mut i = 0;
     while i < lines.len() {
         let line = bare(lines[i]);
-        let end = if line == BEGIN_MARKER {
-            Some(END_MARKER)
+        let found = if line == BEGIN_MARKER {
+            Some((None, END_MARKER.to_owned(), false))
         } else if line == LEGACY_BEGIN_MARKER {
-            Some(LEGACY_END_MARKER)
+            Some((None, LEGACY_END_MARKER.to_owned(), true))
         } else {
-            None
+            line.strip_prefix(BEGIN_MARKER)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| (Some(rest.to_owned()), end_marker(Some(rest)), false))
         };
-        if let Some(end) = end {
-            found_block = true;
-            match lines[i + 1..].iter().position(|l| bare(l) == end) {
-                Some(offset) => i += offset + 2,
-                None => i += 1,
-            }
+        let Some((block_label, end, legacy)) = found else {
+            kept.push(lines[i]);
+            i += 1;
+            continue;
+        };
+        let ours = block_label.as_deref() == label;
+        let drop_stale = !ours && block_label.as_deref().is_some_and(stale);
+        if !ours && !drop_stale {
+            kept.push(lines[i]);
+            i += 1;
             continue;
         }
-        kept.push(lines[i]);
-        i += 1;
+        dropped_stale |= drop_stale;
+        // Where the block sat between blank lines (or at the start), one
+        // of them was skillmod's separator: drop it, so rewriting blocks in
+        // turn does not accumulate blank lines.
+        let separated = kept.last().is_none_or(|l| l.trim().is_empty());
+        match lines[i + 1..].iter().position(|l| bare(l) == end) {
+            Some(offset) => {
+                if ours {
+                    let body = lines[i + 1..i + 1 + offset].iter().map(|l| bare(l));
+                    removed.push((true, legacy, body.collect()));
+                }
+                i += offset + 2;
+                if separated && lines.get(i).is_some_and(|l| l.trim().is_empty()) {
+                    i += 1;
+                }
+            }
+            None => {
+                if ours {
+                    removed.push((false, legacy, Vec::new()));
+                }
+                i += 1;
+            }
+        }
     }
-    if !found_block && entries.is_empty() {
+    if removed.is_empty() && !dropped_stale && entries.is_empty() {
+        return existing.to_owned();
+    }
+    if !dropped_stale
+        && let [(true, false, body)] = removed.as_slice()
+        && *body == entries
+    {
         return existing.to_owned();
     }
     while kept.last().is_some_and(|l| l.trim().is_empty()) {
@@ -139,19 +201,33 @@ pub fn render(existing: &str, entries: &[String]) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(BEGIN_MARKER);
+        out.push_str(&begin_line);
         out.push('\n');
         for entry in &entries {
             out.push_str(entry);
             out.push('\n');
         }
-        out.push_str(END_MARKER);
+        out.push_str(&end_marker(label));
         out.push('\n');
     }
     out
 }
 
-/// Anchors, slash-normalizes, de-duplicates and orders entries.
+fn begin_marker(label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("{BEGIN_MARKER} {label}"),
+        None => BEGIN_MARKER.to_owned(),
+    }
+}
+
+fn end_marker(label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("{END_MARKER} {label}"),
+        None => END_MARKER.to_owned(),
+    }
+}
+
+/// Anchors, slash-normalizes, escapes, de-duplicates and orders entries.
 fn normalize_entries(entries: &[String]) -> Vec<String> {
     let mut local = Vec::new();
     let mut rest = Vec::new();
@@ -161,7 +237,7 @@ fn normalize_entries(entries: &[String]) -> Vec<String> {
         if entry.is_empty() {
             continue;
         }
-        let entry = format!("/{entry}");
+        let entry = format!("/{}", escape_pattern(entry));
         if LOCAL_LAYER_ENTRIES.contains(&entry.as_str()) {
             local.push(entry);
         } else {
@@ -179,13 +255,104 @@ fn normalize_entries(entries: &[String]) -> Vec<String> {
     out
 }
 
+/// Escapes gitignore wildcards, so a path is matched literally.
+fn escape_pattern(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Where a skillmod root's entries go: the exclude file, the root's path
+/// below the work-tree root, and the block label.
+struct Placement {
+    path: PathBuf,
+    prefix: String,
+    label: Option<String>,
+}
+
+/// Locates the exclude file for the skillmod root `repo_root`. Entries in
+/// `info/exclude` are matched against the work-tree root, and every linked
+/// worktree shares the common directory's file, so a root below the
+/// work-tree root or in a linked worktree gets its own labeled block with
+/// prefixed entries; only a root at the top of the main worktree uses the
+/// unlabeled block.
+fn placement(git_program: &Path, repo_root: &Path) -> Result<Option<Placement>> {
+    let run = |absolute: bool| -> Result<Option<String>> {
+        let mut command = Command::new(git_program);
+        command.arg("-C").arg(repo_root).arg("rev-parse");
+        if absolute {
+            command.arg("--path-format=absolute");
+        }
+        let output = command
+            .args([
+                "--git-path",
+                "info/exclude",
+                "--git-dir",
+                "--git-common-dir",
+                "--show-prefix",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| ProjectError::io(git_program, e))?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+    };
+    // `--path-format` needs Git 2.31; retry without it.
+    let Some(text) = (match run(true)? {
+        Some(text) => Some(text),
+        None => run(false)?,
+    }) else {
+        return Ok(None);
+    };
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    let absolute = |p: &str| {
+        let path = PathBuf::from(p);
+        if path.is_absolute() {
+            path
+        } else {
+            repo_root.join(path)
+        }
+    };
+    let (Some(path), Some(git_dir), Some(common_dir)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Ok(None);
+    };
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let prefix = lines.next().unwrap_or("").replace('\\', "/");
+    let linked = !fsutil::same_dir(&absolute(git_dir), &absolute(common_dir));
+    let label = (linked || !prefix.is_empty()).then(|| {
+        fsutil::canonicalize_lenient(repo_root)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(['\n', '\r'], "?")
+    });
+    Ok(Some(Placement {
+        path: absolute(path),
+        prefix,
+        label,
+    }))
+}
+
 /// Rewrites the block in the exclude file of `repo_root` atomically.
-/// Returns `false` (and does nothing) outside a Git work tree, or when the
-/// content is already correct.
+/// `entries` are anchored at `repo_root`; they are re-anchored at the
+/// work-tree root when `repo_root` is below it. Returns `false` (and does
+/// nothing) outside a Git work tree, or when the content is already
+/// correct.
 pub fn write_block(git_program: &Path, repo_root: &Path, entries: &[String]) -> Result<bool> {
-    let Some(path) = exclude_path(git_program, repo_root)? else {
+    let Some(placement) = placement(git_program, repo_root)? else {
         return Ok(false);
     };
+    let path = placement.path;
     let existing = match std::fs::read(&path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
             ProjectError::io(
@@ -196,13 +363,65 @@ pub fn write_block(git_program: &Path, repo_root: &Path, entries: &[String]) -> 
         Err(e) if is_missing(&e) => String::new(),
         Err(e) => return Err(ProjectError::io(path, e)),
     };
-    let updated = render(&existing, entries);
+    let prefix = placement.prefix.trim_end_matches('/');
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            let entry = entry.trim().replace('\\', "/");
+            let entry = entry.trim_start_matches('/');
+            if prefix.is_empty() || entry.is_empty() {
+                entry.to_owned()
+            } else {
+                format!("{prefix}/{entry}")
+            }
+        })
+        .collect();
+    // A labeled block whose root is gone (a removed worktree) is dropped.
+    // The directory alone is not enough: on Windows `git worktree remove`
+    // succeeds but leaves the skill junctions (and their parents) behind.
+    let worktrees = worktree_roots(git_program, repo_root);
+    let stale = |label: &str| {
+        !Path::new(label).is_dir()
+            || worktrees.as_ref().is_some_and(|roots| {
+                !roots
+                    .iter()
+                    .any(|root| label == root || label.starts_with(&format!("{root}/")))
+            })
+    };
+    let updated = render_labeled(&existing, placement.label.as_deref(), &entries, &stale);
     if updated == existing {
         return Ok(false);
     }
     let mode = file_mode(&path);
     fsutil::write_atomic(&path, updated.as_bytes(), mode)?;
     Ok(true)
+}
+
+/// The work-tree roots Git knows for `repo_root`'s repository, in the
+/// same form as block labels. `None` if Git cannot list them.
+fn worktree_roots(git_program: &Path, repo_root: &Path) -> Option<Vec<String>> {
+    let output = Command::new(git_program)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let roots = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("worktree "))
+        .map(|root| {
+            fsutil::canonicalize_lenient(Path::new(root))
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(['\n', '\r'], "?")
+        })
+        .collect();
+    Some(roots)
 }
 
 /// The permission bits of an existing file (0o644 for a new one).

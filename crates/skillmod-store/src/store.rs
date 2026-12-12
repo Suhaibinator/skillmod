@@ -150,7 +150,7 @@ impl Store {
         let repo = &decl.path;
         let version = &decl.version;
         let cache = self.cache();
-        let _lease = cache.lease(LeaseMode::Shared)?;
+        let _lease = cache.lease_cancellable(LeaseMode::Shared, task)?;
 
         let check = |hash: &crate::hash::TreeHash| -> Result<SumCheck> {
             match request.sums.check(repo, version, hash) {
@@ -261,7 +261,7 @@ impl Store {
     ) -> Result<CacheEntry> {
         task.check()?;
         let cache = self.cache();
-        let _lease = cache.lease(LeaseMode::Shared)?;
+        let _lease = cache.lease_cancellable(LeaseMode::Shared, task)?;
         if let Some(entry) = cache.lookup(repo, &version.version)? {
             if entry.source_key != url.source_key() {
                 return Err(StoreError::SourceMismatch {

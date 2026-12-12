@@ -319,6 +319,9 @@ impl Workspace {
             Vec::new()
         };
         let revisions_before = self.revisions()?;
+        // Until the reachability record and links are written (see
+        // `cache_lease`).
+        let _lease = self.cache_lease(task)?;
         let do_user = !request.repo_only && !request.skip_user;
         let mut outcome = SyncOutcome {
             repository: None,

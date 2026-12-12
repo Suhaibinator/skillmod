@@ -102,6 +102,7 @@ impl Workspace {
         require_layer(self, request.layer)?;
         let keys = self.mutation_key([request.layer]);
         let _guards: Vec<_> = keys.iter().map(|k| self.skillmod().lock_key(k)).collect();
+        let _lease = self.cache_lease(task)?;
         let layer = request.layer;
         let scope = self.scope_of(layer)?;
         let loaded = scope.layer(layer).cloned().ok_or(CoreError::NoRepository)?;

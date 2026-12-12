@@ -39,6 +39,19 @@ pub enum ProjectError {
         path: PathBuf,
     },
 
+    /// A mapping directory is spelled differently from the directory on
+    /// disk (it resolved only because the file system ignores case or
+    /// Unicode normalization; it would not resolve on every computer).
+    #[error("{dir}: {written:?} is spelled {} on disk; mapping directories must match exactly", actual.as_deref().map(|a| format!("{a:?}")).unwrap_or_else(|| "differently".to_owned()))]
+    MappingSpelling {
+        /// The directory as written.
+        dir: PathBuf,
+        /// The component as written in the mapping.
+        written: String,
+        /// The component's on-disk spelling, when it could be identified.
+        actual: Option<String>,
+    },
+
     /// A mapped directory has no `SKILL.md`.
     #[error("{dir} has no SKILL.md")]
     MissingSkillFile {

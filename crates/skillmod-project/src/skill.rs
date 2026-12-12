@@ -145,6 +145,12 @@ pub enum SpecViolation {
         /// Length in characters.
         len: usize,
     },
+    /// `SKILL.md` exists but could not be read (for example, permission
+    /// denied). Reported by the effective view; agents skip such a skill.
+    Unreadable {
+        /// The I/O error.
+        message: String,
+    },
 }
 
 impl fmt::Display for SpecViolation {
@@ -186,6 +192,9 @@ impl fmt::Display for SpecViolation {
                     "description is {len} characters (limit {MAX_DESCRIPTION_LEN})"
                 )
             }
+            SpecViolation::Unreadable { message } => {
+                write!(f, "SKILL.md could not be read: {message}")
+            }
         }
     }
 }
@@ -208,7 +217,7 @@ pub struct SkillMetadata {
 /// reasons it is invalid.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillDoc {
-    /// `name` as written (trimmed), when it is a string.
+    /// `name` as written, when it is a string.
     pub name: Option<String>,
     /// `description` as written (trimmed), when it is a string.
     pub description: Option<String>,
@@ -286,9 +295,11 @@ impl SkillDoc {
             None => doc.violations.push(SpecViolation::NameMissing),
             Some(Yaml::Null) => doc.violations.push(SpecViolation::NameEmpty),
             Some(Yaml::String(value)) => {
-                let value = value.trim();
+                // Not trimmed: YAML already drops a plain scalar's blanks, so
+                // any left over were quoted and are part of the name agents
+                // see.
                 doc.violations.extend(name_violations(value));
-                doc.name = Some(value.to_owned());
+                doc.name = Some(value.clone());
             }
             Some(_) => doc.violations.push(SpecViolation::NameNotString),
         }
@@ -418,6 +429,7 @@ pub fn validate_mapping_dir(root: &Path, dir: &str) -> Result<SkillMetadata> {
     if !real_dir.is_dir() {
         return Err(ProjectError::MissingSkillFile { dir: joined });
     }
+    check_spelling(root, &parts)?;
     reject_symlinks(&joined)?;
 
     let doc = read_skill_dir(&joined, NameCheck::Skip)?;
@@ -459,6 +471,42 @@ fn lexical_parts(dir: &str) -> Option<Vec<String>> {
         }
     }
     Some(parts)
+}
+
+/// Fails with [`ProjectError::MappingSpelling`] unless every component of
+/// `parts` below `root` exists on disk with exactly that spelling. A
+/// case-insensitive (or normalization-insensitive) file system opens
+/// `CRLF` for `crlf`, but the manifest would not resolve on a case-sensitive
+/// one.
+fn check_spelling(root: &Path, parts: &[String]) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for part in parts {
+        let entries = fs::read_dir(&current).map_err(|e| ProjectError::io(&current, e))?;
+        let mut exact = false;
+        let mut actual = None;
+        for entry in entries {
+            let name = entry
+                .map_err(|e| ProjectError::io(&current, e))?
+                .file_name();
+            let name = name.to_string_lossy();
+            if name == part.as_str() {
+                exact = true;
+                break;
+            }
+            if actual.is_none() && name.to_lowercase() == part.to_lowercase() {
+                actual = Some(name.into_owned());
+            }
+        }
+        current.push(part);
+        if !exact {
+            return Err(ProjectError::MappingSpelling {
+                dir: current,
+                written: part.clone(),
+                actual,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Fails with [`ProjectError::SymlinkInSkill`] if `dir` or anything below

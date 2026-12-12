@@ -11,7 +11,7 @@ use skillmod_core::ops::skills::VersionsRequest;
 use skillmod_core::ops::sync::SyncRequest;
 use skillmod_core::ops::update::UpdateRequest;
 use skillmod_core::project::AgentId;
-use skillmod_core::store::manifest::SkillDir;
+use skillmod_core::store::manifest::{Manifest, SkillDir};
 use skillmod_core::store::{GitUrl, Layer, RepoPath, VersionQuery};
 use skillmod_core::{CoreError, Preconditions, SyncStatus, Task};
 
@@ -219,6 +219,61 @@ fn move_skill_between_committed_and_local() {
 }
 
 #[test]
+fn moving_to_committed_keeps_a_local_source_override() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    // The team declares tools from `tools`; this clone overrides the same
+    // version with a fork and maps `lint` from it.
+    fx.get(&ws, Layer::Repository, &["skills/review"]);
+    git(&fx.root, &["clone", "-q", "tools", "fork"]);
+    let fork = GitUrl::parse(&fx.root.join("fork").to_string_lossy()).unwrap();
+    ws.get(
+        GetRequest {
+            repo: RepoPath::new("example.com/acme/tools").unwrap(),
+            query: VersionQuery::parse("v1.0.0").unwrap(),
+            git: Some(fork.clone()),
+            skills: Vec::new(),
+            dirs: vec![SkillDir::new("skills/lint").unwrap()],
+            layer: Layer::Local,
+            offline: false,
+            expect: Preconditions::none(),
+        },
+        &Task::new(),
+    )
+    .unwrap();
+    let tools = RepoPath::new("example.com/acme/tools").unwrap();
+    // The local declaration wins when there is one, else the committed one.
+    let effective = || {
+        [
+            ("skill.local.mod", Layer::Local),
+            ("skill.mod", Layer::Repository),
+        ]
+        .into_iter()
+        .find_map(|(file, layer)| {
+            let text = std::fs::read_to_string(fx.consumer.join(file)).ok()?;
+            let parsed = Manifest::parse(layer, None, &text).unwrap();
+            parsed.manifest.repo(&tools).map(|d| d.source.clone())
+        })
+        .unwrap()
+    };
+    assert_eq!(effective(), fork);
+
+    let moved = ws
+        .move_skill(
+            MoveRequest {
+                name: "lint".to_owned(),
+                from: Layer::Local,
+                to: Layer::Repository,
+                expect: Preconditions::none(),
+            },
+            &Task::new(),
+        )
+        .unwrap();
+    assert!(!moved.declaration_removed);
+    assert_eq!(effective(), fork, "the move switched the source");
+}
+
+#[test]
 fn local_only_declaration_is_copied_when_moving_to_committed() {
     let fx = Fixture::new();
     let ws = fx.init();
@@ -243,6 +298,43 @@ fn local_only_declaration_is_copied_when_moving_to_committed() {
     );
     let sums = std::fs::read_to_string(fx.consumer.join("skill.sum")).unwrap();
     assert!(sums.contains("example.com/acme/tools v1.0.0 h1:"), "{sums}");
+}
+
+/// When the unmanaged copy can't be moved aside (here the backups folder is
+/// read-only; across volumes a plain rename fails the same way), adopt
+/// fails without leaving skill.mod mapping a skill whose place is still
+/// taken.
+#[cfg(unix)]
+#[test]
+fn adopt_that_cannot_move_aside_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let ws = fx.init();
+    let mod_path = fx.consumer.join("skill.mod");
+    let before = std::fs::read_to_string(&mod_path).unwrap();
+    let unmanaged = fx.consumer.join(".claude/skills/review");
+    write(&unmanaged.join("SKILL.md"), &skill("review", "Reviews"));
+    let backups = fx.root.join("state/backups/consumer");
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = ws.adopt(
+        AdoptRequest {
+            path: unmanaged.clone(),
+            repo: RepoPath::new("example.com/acme/tools").unwrap(),
+            query: VersionQuery::Latest,
+            git: Some(GitUrl::parse(&fx.source.to_string_lossy()).unwrap()),
+            dir: None,
+            layer: Layer::Repository,
+            move_aside: true,
+            expect: Preconditions::none(),
+        },
+        &Task::new(),
+    );
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(unmanaged.join("SKILL.md").exists());
+    assert_eq!(std::fs::read_to_string(&mod_path).unwrap(), before);
+    assert!(!fx.consumer.join("skill.sum").exists());
 }
 
 #[test]
@@ -391,4 +483,134 @@ fn cancelled_task_stops_before_writing() {
     assert!(err.is_cancelled());
     let manifest = std::fs::read_to_string(fx.consumer.join("skill.mod")).unwrap();
     assert!(!manifest.contains("example.com/acme/tools"));
+}
+
+/// Runs `cache gc --delete` on another thread the first time `when` sees a
+/// matching progress event, and waits up to a second for it, so the
+/// collection runs in the middle of the operation unless the operation
+/// holds a cache lease that makes it wait.
+fn gc_during(
+    skillmod: &skillmod_core::Skillmod,
+    when: fn(&skillmod_core::ProgressEvent) -> bool,
+) -> (Task, std::sync::mpsc::Receiver<()>) {
+    let skillmod = skillmod.clone();
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let task = Task::new().with_progress(move |event| {
+        if !when(&event) || started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let skillmod = skillmod.clone();
+        let done_tx = done_tx.clone();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            skillmod
+                .cache_gc(
+                    skillmod_core::skillmod::GcRequest { delete: true },
+                    &Task::new(),
+                )
+                .unwrap();
+            let _ = ran_tx.send(());
+            let _ = done_tx.send(());
+        });
+        let _ = ran_rx.recv_timeout(std::time::Duration::from_secs(1));
+    });
+    (task, done_rx)
+}
+
+#[test]
+fn cache_gc_during_get_keeps_the_new_snapshot() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    let repo = RepoPath::new("example.com/acme/tools").unwrap();
+    let (task, gc_done) = gc_during(&fx.skillmod, |event| {
+        matches!(
+            event,
+            skillmod_core::ProgressEvent::Phase(skillmod_core::task::Phase::Verifying)
+        )
+    });
+    ws.get(
+        GetRequest {
+            repo: repo.clone(),
+            query: VersionQuery::parse("v1.0.0").unwrap(),
+            git: Some(GitUrl::parse(&fx.source.to_string_lossy()).unwrap()),
+            skills: Vec::new(),
+            dirs: vec![SkillDir::new("skills/review").unwrap()],
+            layer: Layer::Repository,
+            offline: false,
+            expect: Preconditions::none(),
+        },
+        &task,
+    )
+    .unwrap();
+    gc_done
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let version = skillmod_core::store::Version::parse("v1.0.0").unwrap();
+    let entry = fx.skillmod.store().cache().lookup(&repo, &version).unwrap();
+    assert!(
+        entry.is_some_and(|e| e.dir.join("skills/review/SKILL.md").is_file()),
+        "cache gc deleted the snapshot get had just downloaded"
+    );
+}
+
+#[test]
+fn cache_gc_during_the_first_sync_keeps_the_linked_snapshot() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    fx.get(&ws, Layer::Repository, &["skills/review"]);
+    // The repository has never been synced or downloaded from this
+    // computer (for example a fresh clone): nothing records it yet.
+    std::fs::remove_dir_all(fx.root.join("state/projects")).unwrap();
+    let (task, gc_done) = gc_during(&fx.skillmod, |event| {
+        matches!(
+            event,
+            skillmod_core::ProgressEvent::Phase(skillmod_core::task::Phase::Linking)
+        )
+    });
+    let outcome = ws
+        .sync(
+            SyncRequest {
+                repo_only: true,
+                ..Default::default()
+            },
+            &task,
+        )
+        .unwrap();
+    assert!(outcome.repository.unwrap().is_ok());
+    gc_done
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    let linked = fx.consumer.join(".claude/skills/review/SKILL.md");
+    assert!(
+        std::fs::read_to_string(&linked).is_ok(),
+        "cache gc deleted the snapshot sync had just linked"
+    );
+}
+
+#[test]
+fn a_mapping_spelled_with_different_case_is_an_invalid_skill() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    let err = ws
+        .get(
+            GetRequest {
+                repo: RepoPath::new("example.com/acme/tools").unwrap(),
+                query: VersionQuery::parse("v1.0.0").unwrap(),
+                git: Some(GitUrl::parse(&fx.source.to_string_lossy()).unwrap()),
+                skills: Vec::new(),
+                dirs: vec![SkillDir::new("skills/Review").unwrap()],
+                layer: Layer::Repository,
+                offline: false,
+                expect: Preconditions::none(),
+            },
+            &Task::new(),
+        )
+        .unwrap_err();
+    // Case-insensitive file systems find the folder but refuse the
+    // spelling; case-sensitive ones find no SKILL.md. Either way it is the
+    // mapping that is wrong.
+    let report = err.report();
+    assert_eq!(report.kind, skillmod_core::ErrorKind::InvalidSkill, "{err}");
+    assert!(report.path.is_some(), "{err}");
 }

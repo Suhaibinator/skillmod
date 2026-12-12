@@ -19,6 +19,32 @@ pub(crate) fn unique_suffix() -> String {
     format!("{}-{}-{}", std::process::id(), nanos, n)
 }
 
+/// Locks `file` (shared or exclusive), polling so that cancelling `task`
+/// is noticed while another process or thread holds a conflicting lock.
+pub(crate) fn lock_file(
+    file: &fs::File,
+    shared: bool,
+    path: &Path,
+    task: &crate::task::TaskContext,
+) -> Result<()> {
+    let mut delay = std::time::Duration::from_millis(1);
+    loop {
+        task.check()?;
+        let attempt = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(StoreError::io(path, e)),
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Atomically replaces `path` with `bytes`: write a sibling temp file, fsync,
 /// preserve the existing file's permissions (default 0644), rename.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

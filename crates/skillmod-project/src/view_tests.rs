@@ -1078,3 +1078,131 @@ fn teammate_view_applies_the_clash_rule_across_planned_links() {
     );
     assert_eq!(preview.planned, [EntryId(0)]);
 }
+
+#[test]
+fn parent_walk_reaches_the_git_work_tree_root_above_a_nested_skillmod_root() {
+    let w = World::new();
+    // The Git work tree is `repo`; skillmod's root is `repo/svc`.
+    fs::create_dir_all(w.repo.join(".git")).unwrap();
+    let svc = w.repo.join("svc");
+    write_skill(&svc.join(".claude/skills"), "alpha", "nested");
+    write_skill(&w.repo.join(".claude/skills"), "zeta", "top");
+    let view = w.view_with_repo("claude", &[], Some(&svc), None);
+    assert_eq!(
+        summary(&view),
+        [
+            s("alpha", "UnmanagedProject", "active"),
+            s("zeta", "parent", "active"),
+        ]
+    );
+    assert_eq!(
+        view.entries[1].origin,
+        Origin::ParentDirectory {
+            dir: w.repo.clone()
+        }
+    );
+    // Gemini does not walk parents.
+    let gemini = w.view_with_repo("gemini", &[], Some(&svc), None);
+    assert!(gemini.entries.iter().all(|e| e.name != "zeta"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_skill_is_reported_not_fatal() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let user = w.home.join(".claude/skills");
+    let locked = write_skill(&user, "locked", "d");
+    write_skill(&user, "todo", "personal");
+    let file = locked.join("SKILL.md");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        return; // running as root
+    }
+    let view = w.view("claude", &[], None);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        summary(&view),
+        [
+            s("locked", "UnmanagedUser", "invalid"),
+            s("todo", "UnmanagedUser", "active"),
+        ]
+    );
+    assert_eq!(view.entries[0].loaded, Loaded::No);
+
+    // An unreadable category folder (Cursor searches recursively) and an
+    // unreadable skill directory are caveats, not errors.
+    let category = w.repo.join(".cursor/skills/group");
+    write_skill(&category, "inner", "d");
+    write_skill(&w.repo.join(".cursor/skills"), "ok", "d");
+    fs::set_permissions(&category, fs::Permissions::from_mode(0o000)).unwrap();
+    let cursor_dir = w.home.join(".cursor/skills");
+    fs::create_dir_all(&cursor_dir).unwrap();
+    fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = compute_view_in(
+        &ViewInputs {
+            agent: find_agent("cursor").unwrap(),
+            home: &w.home,
+            repo_root: Some(&w.repo),
+            start_dir: None,
+            managed: &[],
+            ownership: &[],
+        },
+        Some(&w.sys),
+        None,
+    );
+    fs::set_permissions(&category, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let view = result.unwrap().0;
+    assert!(view.entries.iter().any(|e| e.name == "ok"));
+    let unreadable: Vec<_> = view
+        .caveats
+        .iter()
+        .filter(|c| c.message.contains("could not be read"))
+        .collect();
+    assert_eq!(unreadable.len(), 2, "{:?}", view.caveats);
+}
+
+#[test]
+fn a_managed_skill_with_a_reserved_name_is_not_reported_as_unsynced() {
+    let w = World::new();
+    let synced = w.managed("synced", ManagedOrigin::RepositoryLayer, "v1.0.0");
+    w.sync(w.repo_scope(), &["claude"], &[&synced]);
+    let view = w.view("claude", std::slice::from_ref(&synced), None);
+    assert!(view.pending.is_empty(), "{:?}", view.pending);
+    assert!(
+        view.caveats
+            .iter()
+            .any(|c| c.fact == "reserved_names" && c.message.contains("synced")),
+        "{:?}",
+        view.caveats
+    );
+    // Agents without the reservation load it.
+    let cursor = w.view("cursor", std::slice::from_ref(&synced), None);
+    assert!(cursor.caveats.iter().all(|c| c.fact != "reserved_names"));
+}
+
+#[test]
+fn a_replacement_inside_a_projection_directory_is_managed_and_not_pending() {
+    let w = World::new();
+    let target = write_skill(&w.repo.join(".claude/skills"), "alpha", "working tree");
+    let alpha = ManagedSkill {
+        name: SkillName::new("alpha").unwrap(),
+        origin: ManagedOrigin::LocalLayer,
+        source: ManagedSource {
+            repo: "example.com/src".into(),
+            version: None,
+            dir: "skills/alpha".into(),
+            replacement: Some(w.repo.join(".claude")),
+        },
+        target,
+    };
+    w.sync(w.repo_scope(), &["claude", "codex"], &[&alpha]);
+    let managed = [alpha];
+    let view = w.view("claude", &managed, None);
+    assert_eq!(summary(&view), [s("alpha", "LocalLayer", "active")]);
+    assert!(view.pending.is_empty(), "{:?}", view.pending);
+    let codex = w.view("codex", &managed, None);
+    assert_eq!(summary(&codex), [s("alpha", "LocalLayer", "active")]);
+    assert!(codex.pending.is_empty());
+}

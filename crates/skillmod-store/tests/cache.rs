@@ -492,6 +492,70 @@ fn exclusive_lease_waits_for_shared_leases_across_threads() {
     assert!(acquired.load(Ordering::SeqCst));
 }
 
+/// Installing waits while `cache gc --delete` holds the exclusive lease,
+/// but cancelling the task stops the wait.
+#[test]
+fn cancellation_interrupts_waiting_for_a_lease() {
+    let temp = Temp::new();
+    let cache = cache(&temp);
+    let exclusive = cache.lease(LeaseMode::Exclusive).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        drop(exclusive);
+    });
+    let task = TaskContext::none();
+    let cancel = task.cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = cache
+        .install(&simple("example.com/acme/wait", "v1.0.0", "x"), &task)
+        .unwrap_err();
+    let waited = started.elapsed();
+    assert!(matches!(err, StoreError::Cancelled), "{err}");
+    assert!(
+        waited < Duration::from_secs(5),
+        "cancellation took {waited:?}"
+    );
+    release.join().unwrap();
+    // The cancelled waiter left the lock usable.
+    drop(cache.lease(LeaseMode::Exclusive).unwrap());
+}
+
+/// Read-only staging directories left by an install that was killed are
+/// removed once an exclusive lease (`cache gc --delete`) proves no install
+/// is running; a shared lease leaves them alone.
+#[test]
+fn exclusive_lease_removes_abandoned_install_staging() {
+    let temp = Temp::new();
+    let cache = cache(&temp);
+    let entry = cache
+        .install(&simple("example.com/acme/left", "v1.0.0", "x"), &none())
+        .unwrap();
+    let versions = cache.versions_dir(&entry.repo);
+    let staging = versions.join(".install-999-1-1");
+    std::fs::create_dir_all(staging.join("files/skills")).unwrap();
+    std::fs::write(staging.join("files/skills/SKILL.md"), "partial").unwrap();
+    for path in [
+        staging.join("files/skills/SKILL.md"),
+        staging.join("files/skills"),
+        staging.join("files"),
+        staging.clone(),
+    ] {
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+
+    drop(cache.lease(LeaseMode::Shared).unwrap());
+    assert!(staging.exists());
+    drop(cache.lease(LeaseMode::Exclusive).unwrap());
+    assert!(!staging.exists());
+    cache.verify(&entry, &none()).unwrap();
+}
+
 const HELPER_ENV: &str = "SKILLMOD_CACHE_LEASE_HELPER_ROOT";
 
 /// Not a real test: when spawned with `HELPER_ENV`, holds a shared lease
@@ -561,6 +625,53 @@ fn exclusive_lease_waits_for_shared_lease_in_another_process() {
     assert!(child.wait().unwrap().success());
     waiter.join().unwrap();
     assert!(acquired.load(Ordering::SeqCst));
+}
+
+#[test]
+fn cancellation_interrupts_waiting_for_a_lease_held_by_another_process() {
+    let temp = Temp::new();
+    let root = temp.path().join("mod");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "lease_helper_process",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HELPER_ENV, &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = false;
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 {
+        if line.trim_end().ends_with("locked") {
+            ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(ready, "helper never reported its lease");
+
+    let cache = SnapshotCache::new(root, Limits::default());
+    let task = TaskContext::none();
+    let cancel = task.cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = cache
+        .lease_cancellable(LeaseMode::Exclusive, &task)
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Cancelled), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    drop(cache.lease(LeaseMode::Exclusive).unwrap());
 }
 
 #[test]

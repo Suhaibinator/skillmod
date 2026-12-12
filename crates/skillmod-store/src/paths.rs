@@ -37,6 +37,11 @@ fn check_elem(elem: &str, kind: Kind) -> Result<(), String> {
     if elem.ends_with('.') {
         return Err(format!("trailing dot in path element {elem:?}"));
     }
+    // Windows strips trailing spaces from path elements as it does trailing
+    // dots, so such a file would be written (and hashed) under another name.
+    if elem.ends_with(' ') {
+        return Err(format!("trailing space in path element {elem:?}"));
+    }
     for c in elem.chars() {
         let ok = match kind {
             Kind::Import => import_path_ok(c),
@@ -248,6 +253,7 @@ mod tests {
             "skills/review/SKILL.md",
             ".github/x",
             "a b/c d.md",
+            "notes/todo .md",
             "ñ/x",
         ] {
             assert!(check_snapshot_file_path(ok).is_ok(), "{ok}");
@@ -264,6 +270,10 @@ mod tests {
             "x*y",
             "a/aux.txt",
             "a\0b",
+            // Windows drops trailing spaces (like trailing dots) from path
+            // elements, so these would be written under another name.
+            "notes/todo.md ",
+            "docs /x",
         ] {
             assert!(check_snapshot_file_path(bad).is_err(), "{bad}");
         }

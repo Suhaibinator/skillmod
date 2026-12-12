@@ -406,7 +406,9 @@ fn fill_store(report: &mut ErrorReport, error: &StoreError) {
 
 fn fill_project(report: &mut ErrorReport, error: &ProjectError) {
     report.kind = match error {
-        ProjectError::InvalidSkill { dir, .. } | ProjectError::MissingSkillFile { dir } => {
+        ProjectError::InvalidSkill { dir, .. }
+        | ProjectError::MissingSkillFile { dir }
+        | ProjectError::MappingSpelling { dir, .. } => {
             report.path = Some(dir.clone());
             ErrorKind::InvalidSkill
         }

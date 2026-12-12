@@ -206,7 +206,7 @@ fn cached_entry_from_another_source_is_rebound_only_for_identical_content() {
         .unwrap();
 
     // The same repository under another URL serves the same tree.
-    let fork_url = GitUrl::parse(&format!("file://{}", repo.dir.display())).unwrap();
+    let fork_url = GitUrl::parse(&support::file_url(&repo.dir)).unwrap();
     let fork = RepoDecl {
         source: fork_url.clone(),
         ..original.clone()

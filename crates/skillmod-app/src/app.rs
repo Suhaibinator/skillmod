@@ -32,13 +32,13 @@ use skillmod_core::project::AgentId;
 use skillmod_core::project::agents::{AGENTS, AgentSpec, find_agent};
 use skillmod_core::repo_view::UserRepoClash;
 use skillmod_core::status::SourceFailure;
-use skillmod_core::store::manifest::SkillDir;
+use skillmod_core::store::manifest::{Revision, SkillDir};
 use skillmod_core::store::{GitUrl, Layer, RepoPath, Timestamp, VersionQuery};
 use skillmod_core::task::{Phase, ProgressEvent};
 use skillmod_core::workspace::WorkspaceSnapshot;
 use skillmod_core::{
     CancelToken, CoreError, EditBatch, ErrorKind, ErrorReport, Preconditions, RepoView, Skillmod,
-    SyncStatus, Task, WatchEvent, WatchTarget, Watcher, Workspace,
+    SyncStatus, Task, WatchEvent, WatchTarget, Watcher, Workspace, WorkspaceRevisions,
 };
 
 use crate::format;
@@ -96,6 +96,27 @@ pub struct UndoEntry {
     /// Adopt only: (backup, original). Undo moves the folder back once the
     /// sync after it has removed Skillmod's link (§8.6, Q6).
     pub restore: Option<(PathBuf, PathBuf)>,
+    /// The text the edit left in each file (absent: the file was removed),
+    /// so an undo conflict's `Show What Changed` compares with it (F17).
+    pub written: BTreeMap<PathBuf, String>,
+}
+
+/// A finished edit: its batch, where an adopted folder was moved, and the
+/// text it left in each file.
+type IntentDone = (EditBatch, Option<PathBuf>, BTreeMap<PathBuf, String>);
+
+/// The text each file of `batch` holds now, if it is still what the batch
+/// wrote (read right after the write, in the background).
+fn written_texts(batch: &EditBatch) -> BTreeMap<PathBuf, String> {
+    batch
+        .edits
+        .iter()
+        .filter_map(|e| {
+            let bytes = std::fs::read(&e.path).ok()?;
+            (Revision::of_bytes(&bytes) == e.after_revision)
+                .then(|| (e.path.clone(), String::from_utf8_lossy(&bytes).into_owned()))
+        })
+        .collect()
 }
 
 /// One workspace in the sidebar.
@@ -155,6 +176,9 @@ pub struct Ws {
     pub pending_restore: Vec<(PathBuf, PathBuf)>,
     /// Load generation (ignore stale results).
     pub load_gen: u64,
+    /// Preview generation (ignore stale preview results). Separate from
+    /// `load_gen`: starting or stopping the preview never drops a reload.
+    pub preview_gen: u64,
     /// Last poll fingerprint.
     pub fingerprint: Option<u64>,
     /// Our own last write (suppress "changed outside" toasts).
@@ -219,6 +243,7 @@ impl Ws {
             select_after_load: Vec::new(),
             pending_restore: Vec::new(),
             load_gen: 0,
+            preview_gen: 0,
             fingerprint: None,
             last_self_write: None,
             preview: None,
@@ -1172,15 +1197,38 @@ pub struct SkillmodApp {
     pub updates_at: BTreeMap<String, Timestamp>,
     /// A path to add once a window is available (F1 step 4).
     pub pending_open: Option<PathBuf>,
-    /// Workspaces whose next sync follows a team edit the user made, so it
-    /// may record that edit's checksums in `skill.sum` (§9.5).
-    pub trust_next: BTreeSet<Root>,
     /// Core reported no connection on the last sync (§9.1 *Offline*).
     pub offline: bool,
     /// When the connection was last probed while offline.
     pub last_probe: Option<Instant>,
     /// Workspaces whose next sync probes the network even while offline.
     pub probe_next: BTreeSet<Root>,
+    /// Files the app itself wrote, with the revision it left them at (the
+    /// last [`OWN_WRITES_KEPT`]). A change to a revision listed here is the
+    /// app's own; any other is an edit outside Skillmod (F18).
+    pub own_writes: Vec<(PathBuf, Revision)>,
+    /// Edits and undos running (their writes may land before their result
+    /// is recorded in `own_writes`).
+    pub writes_running: u32,
+}
+
+/// How many of the app's own writes are remembered.
+const OWN_WRITES_KEPT: usize = 256;
+
+/// A path with its parent directory resolved, so the watcher's paths and
+/// core's compare equal (e.g. `/var` and `/private/var` on macOS).
+fn file_key(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `skill.sum`, `skill.local.sum` (syncs write these, never manifests).
+fn is_sum_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "sum")
 }
 
 /// Construction options.
@@ -1342,10 +1390,11 @@ impl SkillmodApp {
             updates: BTreeMap::new(),
             updates_at: BTreeMap::new(),
             pending_open: None,
-            trust_next: BTreeSet::new(),
             offline: false,
             last_probe: None,
             probe_next: BTreeSet::new(),
+            own_writes: Vec::new(),
+            writes_running: 0,
             skillmod,
         };
         app.enabled = if first_run {
@@ -1420,6 +1469,99 @@ impl SkillmodApp {
     /// Mutable workspace by root.
     pub fn ws_mut(&mut self, root: &Root) -> Option<&mut Ws> {
         self.workspaces.iter_mut().find(|w| &w.root == root)
+    }
+
+    /// Remembers a file the app wrote, at the revision it left it.
+    fn remember_write(&mut self, path: &Path, revision: Revision) {
+        let key = file_key(path);
+        self.own_writes
+            .retain(|(p, r)| !(p == &key && r == &revision));
+        self.own_writes.push((key, revision));
+        if self.own_writes.len() > OWN_WRITES_KEPT {
+            let extra = self.own_writes.len() - OWN_WRITES_KEPT;
+            self.own_writes.drain(..extra);
+        }
+    }
+
+    /// Remembers every file of an edit batch the app wrote.
+    fn remember_batch(&mut self, batch: &EditBatch) {
+        for edit in &batch.edits {
+            self.remember_write(&edit.path, edit.after_revision.clone());
+        }
+    }
+
+    /// True if the app itself left `path` at `revision`.
+    pub fn is_own_write(&self, path: &Path, revision: &Revision) -> bool {
+        let key = file_key(path);
+        self.own_writes
+            .iter()
+            .any(|(p, r)| p == &key && r == revision)
+    }
+
+    /// True if a watched file now holds what the app wrote (or what a
+    /// running edit or sync of the app may just have written).
+    fn file_change_is_ours(&self, path: &Path, syncing: bool) -> bool {
+        if self.writes_running > 0 || (syncing && is_sum_file(path)) {
+            return true;
+        }
+        Revision::of_file(path).is_ok_and(|r| self.is_own_write(path, &r))
+    }
+
+    /// True if every difference between `base` and `now` is the app's own
+    /// write: its edits and undos (by revision), a sync's checksum files,
+    /// its own settings changes. An edit outside Skillmod made during or
+    /// just after a sync is not (F18).
+    pub fn changes_are_ours(
+        &self,
+        ws: &Ws,
+        base: &WorkspaceRevisions,
+        now: &WorkspaceRevisions,
+    ) -> bool {
+        let writing = self.writes_running > 0;
+        let syncing = ws.sync_running.is_some();
+        let layers = [
+            (
+                Layer::Repository,
+                base.repository.as_ref(),
+                now.repository.as_ref(),
+            ),
+            (Layer::Local, base.local.as_ref(), now.local.as_ref()),
+            (Layer::User, Some(&base.user), Some(&now.user)),
+        ];
+        for (layer, before, after) in layers {
+            if before == after {
+                continue;
+            }
+            let Some(after) = after else { return false };
+            let files = ws
+                .workspace
+                .as_ref()
+                .and_then(|w| w.layer_files(layer).ok());
+            let own = |path: Option<&Path>, revision: &Revision| {
+                path.is_some_and(|p| self.is_own_write(p, revision))
+            };
+            if before.map(|b| &b.manifest) != Some(&after.manifest)
+                && !writing
+                && !own(
+                    files.as_ref().map(|f| f.manifest.as_path()),
+                    &after.manifest,
+                )
+            {
+                return false;
+            }
+            if before.map(|b| &b.sum) != Some(&after.sum)
+                && !writing
+                && !syncing
+                && !own(files.as_ref().map(|f| f.sum.as_path()), &after.sum)
+            {
+                return false;
+            }
+        }
+        base.settings == now.settings
+            || syncing
+            || ws
+                .last_self_write
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(3000))
     }
 
     /// The selected workspace.
@@ -1796,6 +1938,9 @@ impl SkillmodApp {
                         Vec::new(),
                     );
                     self.reload(&key, true, cx);
+                } else if self.ws(&key).is_some_and(|w| w.missing) {
+                    // `Locate…` found a missing repository where it was.
+                    self.reload(&key, true, cx);
                 }
                 self.select(key, cx);
             }
@@ -1827,6 +1972,22 @@ impl SkillmodApp {
     /// frozen sync starts afterwards if the inputs changed (§9.5).
     pub fn reload(&mut self, root: &Root, auto_sync: bool, cx: &mut Context<Self>) {
         let git = self.skillmod.git_program().to_path_buf();
+        // A repository missing at launch (or since) is opened again once
+        // its folder is back, and watched from then on.
+        let reopened = self
+            .ws(root)
+            .and_then(|ws| match (&ws.workspace, &ws.root) {
+                (None, Some(path)) if path.is_dir() => self.skillmod.open_root(path).ok(),
+                _ => None,
+            });
+        if let Some(workspace) = reopened {
+            if let (Some(w), Some(path)) = (self.watcher.as_mut(), root.as_ref()) {
+                let _ = w.watch(WatchTarget::Repository(path.clone()));
+            }
+            if let Some(ws) = self.ws_mut(root) {
+                ws.workspace = Some(workspace);
+            }
+        }
         let Some(ws) = self.ws_mut(root) else { return };
         let Some(workspace) = ws.workspace.clone() else {
             ws.missing = true;
@@ -1886,20 +2047,25 @@ impl SkillmodApp {
         if self.sheet.as_ref().is_none_or(|s| !s.is_welcome()) {
             self.enabled = enabled_now;
         }
-        // Sheets on stale data get the reload strip (F18).
-        let ours = self.ws(root).is_some_and(|w| {
-            w.sync_running.is_some()
-                || w.last_self_write
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(3000))
+        // Sheets on stale data get the reload strip (F18): any change the
+        // app didn't write itself.
+        let marked = self.ws(root).and_then(|ws| {
+            let data = ws.data.clone()?;
+            let ours = self
+                .sheet
+                .as_ref()
+                .and_then(|s| s.base.as_ref())
+                .is_none_or(|(_, base)| self.changes_are_ours(ws, base, &data.snapshot.revisions));
+            Some((data, ours))
         });
-        if let Some(sheet) = self.sheet.as_mut()
-            && let Some(data) = self
-                .workspaces
-                .iter()
-                .find(|w| &w.root == root)
-                .and_then(|w| w.data.clone())
+        if let Some((data, ours)) = marked
+            && let Some(sheet) = self.sheet.as_mut()
         {
             sheet.mark_stale_if_changed(root, &data.snapshot.revisions, ours);
+        }
+        // A Trust sheet always shows what skill.mod declares (§9.5).
+        if self.sheet.as_ref().is_some_and(|s| s.stale.is_none()) {
+            self.refresh_trust_sheet(root, cx);
         }
         if start_sync {
             self.sync(root, true, cx);
@@ -2111,14 +2277,16 @@ impl SkillmodApp {
             ws.cancelled = false;
         }
         let root = root.clone();
-        // §9.5 / §17.15: only an edit to the team's declarations may write
-        // the committed skill.sum; every other sync is frozen for it (local
-        // and user checksums are still recorded). Trust records one source
-        // with core's `trust`, never through a sync. One failing source
-        // never stops the others (F14, §9.1).
-        let after_team_edit = self.trust_next.remove(&root);
+        // §9.5 / §17.15: every sync is frozen for the committed skill.sum
+        // (local and user checksums are still recorded). An edit to the
+        // team's declarations records its own source's checksum when it
+        // writes skill.mod (core's get, map, move); Trust records one source
+        // with core's `trust`. A sync never records the missing checksum of
+        // another team source, which still waits for the user's OK
+        // (decision 26). One failing source never stops the others (F14,
+        // §9.1).
         let request = SyncRequest {
-            frozen_committed: !after_team_edit,
+            frozen_committed: true,
             isolate_sources: true,
             // While offline, the app's own syncs use only caches.
             offline: self.offline && automatic && !self.probe_next.remove(&root),
@@ -2145,6 +2313,21 @@ impl SkillmodApp {
         result: Result<SyncOutcome, CoreError>,
         cx: &mut Context<Self>,
     ) {
+        // The checksum files the sync wrote are the app's own writes.
+        if let Ok(outcome) = &result {
+            let written: Vec<PathBuf> = outcome
+                .repository
+                .iter()
+                .chain(outcome.user.iter())
+                .filter_map(|r| r.as_ref().ok())
+                .flat_map(|scope| scope.sums_written.iter().cloned())
+                .collect();
+            for path in written {
+                if let Ok(revision) = Revision::of_file(&path) {
+                    self.remember_write(&path, revision);
+                }
+            }
+        }
         // A whole scope failing is *Sync failed*; sources failing while the
         // rest were placed are *Sync partly failed* (§9.1).
         let failure: Option<ErrorReport> = match &result {
@@ -2463,10 +2646,13 @@ impl SkillmodApp {
         let root = root.clone();
         let job_intent = intent.clone();
         self.spawned += 1;
-        let job =
-            cx.background_spawn(
-                async move { execute_intent(&workspace, &job_intent, expect, &task) },
-            );
+        self.writes_running += 1;
+        let job = cx.background_spawn(async move {
+            execute_intent(&workspace, &job_intent, expect, &task).map(|(batch, moved)| {
+                let written = written_texts(&batch);
+                (batch, moved, written)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |app, cx| {
@@ -2486,12 +2672,14 @@ impl SkillmodApp {
         intent: Intent,
         label: String,
         team_version: Option<String>,
-        result: Result<(EditBatch, Option<PathBuf>), CoreError>,
+        result: Result<IntentDone, CoreError>,
         cx: &mut Context<Self>,
     ) {
+        self.writes_running = self.writes_running.saturating_sub(1);
         match result {
-            Ok((batch, moved_to)) => {
+            Ok((batch, moved_to, written)) => {
                 self.finish_activity(id, ActivityState::Done, None);
+                self.remember_batch(&batch);
                 if let Some(ws) = self.ws_mut(root) {
                     ws.last_self_write = Some(Instant::now());
                     if !batch.is_empty() {
@@ -2505,6 +2693,7 @@ impl SkillmodApp {
                             label: label.clone(),
                             batch,
                             restore,
+                            written,
                         });
                         ws.redo.clear();
                     }
@@ -2574,14 +2763,9 @@ impl SkillmodApp {
                     self.close_sheet();
                 }
                 self.reload(root, false, cx);
-                // Trust and Change Git URL record their own checksum; the
-                // sync after them stays frozen so no other source's missing
+                // The edit recorded its own checksum; the sync after it is
+                // frozen for skill.sum, so no other source's missing
                 // checksum gets recorded (decision 26).
-                if intent.touches_team()
-                    && !matches!(intent, Intent::Trust { .. } | Intent::ChangeUrl { .. })
-                {
-                    self.trust_next.insert(root.clone());
-                }
                 self.sync(root, false, cx);
             }
             Err(CoreError::Conflict { layer, path, .. }) => {
@@ -2685,7 +2869,13 @@ impl SkillmodApp {
         let root = root.clone();
         let batch = entry.batch.clone();
         self.spawned += 1;
-        let job = cx.background_spawn(async move { workspace.undo(&batch, &Task::new()) });
+        self.writes_running += 1;
+        let job = cx.background_spawn(async move {
+            workspace.undo(&batch, &Task::new()).map(|inverse| {
+                let written = written_texts(&inverse);
+                (inverse, written)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |app, cx| {
@@ -2701,11 +2891,13 @@ impl SkillmodApp {
         root: &Root,
         entry: UndoEntry,
         redo: bool,
-        result: Result<EditBatch, CoreError>,
+        result: Result<(EditBatch, BTreeMap<PathBuf, String>), CoreError>,
         cx: &mut Context<Self>,
     ) {
+        self.writes_running = self.writes_running.saturating_sub(1);
         match result {
-            Ok(inverse) => {
+            Ok((inverse, written)) => {
+                self.remember_batch(&inverse);
                 let label = entry.label.clone();
                 if let Some(ws) = self.ws_mut(root) {
                     ws.last_self_write = Some(Instant::now());
@@ -2715,6 +2907,7 @@ impl SkillmodApp {
                         // Redo doesn't move the folder aside again; the
                         // next sync names it if it's in the way.
                         restore: None,
+                        written,
                     };
                     if !redo && let Some(r) = entry.restore.clone() {
                         ws.pending_restore.push(r);
@@ -2736,14 +2929,6 @@ impl SkillmodApp {
                         vec![ToastAction::Redo(root.clone())],
                     );
                 }
-                if entry
-                    .batch
-                    .edits
-                    .iter()
-                    .any(|e| e.path.file_name().is_some_and(|n| n == "skill.mod"))
-                {
-                    self.trust_next.insert(root.clone());
-                }
                 self.reload(root, false, cx);
                 self.sync(root, false, cx);
             }
@@ -2760,20 +2945,12 @@ impl SkillmodApp {
                     CoreError::Conflict { layer, .. } => file_label(*layer).to_owned(),
                     _ => "A file".to_owned(),
                 };
+                // What the app left in the file, against what's there now.
                 let (before, after) = match &e {
-                    CoreError::Conflict { path, .. } => {
-                        let expected = entry
-                            .batch
-                            .edits
-                            .iter()
-                            .find(|f| &f.path == path)
-                            .map(|f| f.path.clone());
-                        let _ = expected;
-                        (
-                            String::new(),
-                            std::fs::read_to_string(path).unwrap_or_default(),
-                        )
-                    }
+                    CoreError::Conflict { path, .. } => (
+                        entry.written.get(path).cloned().unwrap_or_default(),
+                        std::fs::read_to_string(path).unwrap_or_default(),
+                    ),
                     _ => (String::new(), String::new()),
                 };
                 self.sheet = Some(Sheet::undo_conflict(
@@ -2978,13 +3155,27 @@ impl SkillmodApp {
             WatchTarget::Repository(root) => vec![Some(root.clone())],
             WatchTarget::User => self.workspaces.iter().map(|w| w.root.clone()).collect(),
         };
-        let ours = roots.iter().any(|r| {
-            self.ws(r).is_some_and(|w| {
-                w.sync_running.is_some()
-                    || w.last_self_write
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(2500))
+        let syncing = roots
+            .iter()
+            .any(|r| self.ws(r).is_some_and(|w| w.sync_running.is_some()));
+        // Manifests and sums: the app's own write only if the file holds a
+        // revision the app wrote (F18; a sync or its 2.5 s aftermath is no
+        // cover for someone else's edit). settings.toml (and an event that
+        // names no file) keeps the timing test.
+        let ours = if file == "settings.toml" || event.paths.is_empty() {
+            roots.iter().any(|r| {
+                self.ws(r).is_some_and(|w| {
+                    w.sync_running.is_some()
+                        || w.last_self_write
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(2500))
+                })
             })
-        });
+        } else {
+            event
+                .paths
+                .iter()
+                .all(|p| self.file_change_is_ours(p, syncing))
+        };
         if file == "settings.toml" {
             if !ours {
                 self.toast(
@@ -3134,7 +3325,7 @@ impl SkillmodApp {
 
     /// Text size (⌘= / ⌘- / ⌘0).
     pub fn set_text_scale(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
-        const STEPS: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
+        const STEPS: [f32; 5] = crate::prefs::TEXT_SCALE_STEPS;
         let current = STEPS
             .iter()
             .position(|s| (s - self.prefs.text_scale).abs() < 0.01)

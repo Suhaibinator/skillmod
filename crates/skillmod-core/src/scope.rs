@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use skillmod_project::projection::ScopeKind;
 use skillmod_project::skill::validate_mapping_dir;
-use skillmod_store::cache::CacheEntry;
+use skillmod_store::cache::{CacheEntry, CacheLease, LeaseMode};
 use skillmod_store::layers::{
     LayerFiles, LayeredMap, MergedDeclarations, MergedMappings, MergedRepo, NamedMap,
     merge_declarations, merge_mappings, user_declarations,
@@ -248,6 +248,20 @@ impl Workspace {
             rebound: ensured.rebound,
         };
         Ok((Content::Cache(ensured.entry), source))
+    }
+
+    /// A shared cache lease for an operation that ensures snapshots and
+    /// then writes manifests, links, or the reachability record. Hold it
+    /// until [`Workspace::record_reachable`] has run: otherwise a
+    /// concurrent `cache gc --delete` can see a just-ensured snapshot as
+    /// unreferenced and delete it. Waiting for a running collection stops
+    /// when `task` is cancelled.
+    pub(crate) fn cache_lease(&self, task: &Task) -> Result<CacheLease> {
+        Ok(self
+            .skillmod()
+            .store()
+            .cache()
+            .lease_cancellable(LeaseMode::Shared, &task.store_context())?)
     }
 
     /// Records that the repository was used, so `cache gc` keeps its

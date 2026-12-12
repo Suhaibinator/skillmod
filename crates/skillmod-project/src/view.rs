@@ -590,10 +590,13 @@ pub(crate) fn compute_view_in(
     if let (Some(root), Some(start)) = (&repo_root, &start_dir) {
         let mut bases = vec![start.clone()];
         if agent.walks_parents == Fact::Known(true) {
+            // Agents walk up to the Git work-tree root, which may be above
+            // skillmod's root (a skill.mod in a monorepo sub-directory).
+            let top = work_tree_root(root);
             let mut current = start.as_path();
-            while current != root.as_path() {
+            while current != top.as_path() {
                 match current.parent() {
-                    Some(parent) if parent.starts_with(root) => {
+                    Some(parent) if parent.starts_with(&top) => {
                         bases.push(parent.to_path_buf());
                         current = parent;
                     }
@@ -667,6 +670,8 @@ pub(crate) fn compute_view_in(
     let mut drafts: Vec<Draft> = Vec::new();
     let mut nested_skill_folders: Vec<PathBuf> = Vec::new();
     let mut downloaded: BTreeSet<String> = BTreeSet::new();
+    // Directories the agent would read but this process cannot.
+    let mut unreadable: Vec<(PathBuf, String)> = Vec::new();
     for (dir_index, dir) in read_dirs.iter().enumerate() {
         let first_of_dir = drafts.len();
         if let (Some(teammate), Some(extra)) = (teammate, extra.as_mut()) {
@@ -692,7 +697,8 @@ pub(crate) fn compute_view_in(
                     });
                     continue;
                 }
-                return Err(ProjectError::io(&dir.path, e));
+                unreadable.push((dir.path.clone(), e.to_string()));
+                continue;
             }
         };
         // (path, directory name, depth below `dir`), depth-first in name
@@ -707,7 +713,13 @@ pub(crate) fn compute_view_in(
                 && depth < MAX_SKILL_DIR_DEPTH
                 && is_category_folder(&path)
             {
-                let children = list_names(agent, &path).map_err(|e| ProjectError::io(&path, e))?;
+                let children = match list_names(agent, &path) {
+                    Ok(children) => children,
+                    Err(e) => {
+                        unreadable.push((path.clone(), e.to_string()));
+                        continue;
+                    }
+                };
                 stack.extend(
                     children
                         .into_iter()
@@ -831,9 +843,29 @@ pub(crate) fn compute_view_in(
             ),
         });
     }
+    for (path, error) in unreadable {
+        caveats.push(Caveat {
+            fact: "unreadable".to_owned(),
+            message: format!(
+                "{} could not be read ({error}); skills in it are not shown.",
+                path.display()
+            ),
+        });
+    }
     let pending = if teammate.is_some() {
         Vec::new()
     } else {
+        for skill in inputs.managed {
+            if agent.is_reserved_name(skill.name.as_str()) {
+                caveats.push(Caveat {
+                    fact: "reserved_names".to_owned(),
+                    message: format!(
+                        "{} never loads a skill named {}, because the name is reserved; skillmod still links it for other agents.",
+                        agent.display_name, skill.name
+                    ),
+                });
+            }
+        }
         pending_skills(inputs, &entries, repo_root.as_deref(), &home)
     };
 
@@ -1009,7 +1041,17 @@ fn read_entry(
     let doc = if broken_target.is_some() {
         SkillDoc::default()
     } else {
-        read_skill_dir(path, NameCheck::MatchDirectory)?
+        match read_skill_dir(path, NameCheck::MatchDirectory) {
+            Ok(doc) => doc,
+            // The agent cannot read it either; show it rather than fail.
+            Err(ProjectError::Io { source, .. }) => SkillDoc {
+                violations: vec![SpecViolation::Unreadable {
+                    message: source.to_string(),
+                }],
+                ..SkillDoc::default()
+            },
+            Err(e) => return Err(e),
+        }
     };
 
     // Origin: a link is managed only if an ownership record says skillmod
@@ -1040,7 +1082,26 @@ fn read_entry(
         }
     }
 
-    let missing_file = doc.violations.contains(&SpecViolation::MissingFile);
+    // A local replacement whose skill directory is itself in a projection
+    // directory: skillmod creates no link there, but it is the managed skill.
+    if !is_link {
+        let layer = match &dir.kind {
+            DirKind::Project => Some(ScopeKind::Repository),
+            DirKind::User => Some(ScopeKind::User),
+            _ => None,
+        };
+        if let Some(m) = layer.and_then(|kind| native_managed(inputs.managed, kind, dir_name, path))
+        {
+            origin = managed_origin(m.origin);
+        }
+    }
+
+    let missing_file = doc.violations.iter().any(|v| {
+        matches!(
+            v,
+            SpecViolation::MissingFile | SpecViolation::Unreadable { .. }
+        )
+    });
     let (status, loaded) = if let Some(target) = &broken_target {
         (
             EntryStatus::BrokenLink {
@@ -1124,6 +1185,36 @@ fn find_managed<'a>(
         .filter(in_scope)
         .find(|m| fsutil::same_dir(&m.target, owned_target))
         .or_else(|| managed.iter().find(in_scope))
+}
+
+/// The managed skill whose target *is* the real directory `path`.
+fn native_managed<'a>(
+    managed: &'a [ManagedSkill],
+    kind: ScopeKind,
+    dir_name: &str,
+    path: &Path,
+) -> Option<&'a ManagedSkill> {
+    managed.iter().find(|m| {
+        m.name.as_str() == dir_name
+            && match kind {
+                ScopeKind::Repository => matches!(
+                    m.origin,
+                    ManagedOrigin::RepositoryLayer | ManagedOrigin::LocalLayer
+                ),
+                ScopeKind::User => m.origin == ManagedOrigin::UserLayer,
+            }
+            && fsutil::same_dir(&m.target, path)
+    })
+}
+
+/// The Git work-tree root containing `dir`: the nearest directory, from
+/// `dir` up, holding a `.git` entry (a directory, or a file in a linked
+/// worktree or submodule). `dir` itself if there is none.
+fn work_tree_root(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|d| fs::symlink_metadata(d.join(".git")).is_ok())
+        .unwrap_or(dir)
+        .to_path_buf()
 }
 
 fn managed_origin(origin: ManagedOrigin) -> Origin {
@@ -1325,15 +1416,21 @@ fn pending_skills(
         };
         let linked = entries.iter().any(|e| {
             e.location.path.file_name().and_then(|n| n.to_str()) == Some(skill.name.as_str())
-                && e.location.link.as_ref().is_some_and(|l| {
-                    l.target_exists
-                        && fsutil::same_dir(
-                            &resolve_link_target(&e.location.path, &l.target),
-                            &skill.target,
-                        )
-                })
+                && match e.location.link.as_ref() {
+                    Some(l) => {
+                        l.target_exists
+                            && fsutil::same_dir(
+                                &resolve_link_target(&e.location.path, &l.target),
+                                &skill.target,
+                            )
+                    }
+                    // A replacement directory inside a projection directory.
+                    None => fsutil::same_dir(&e.location.path, &skill.target),
+                }
         });
-        if linked {
+        // The agent never lists a reserved name, so there is no entry to
+        // find; that is reported as a caveat instead.
+        if linked || inputs.agent.is_reserved_name(skill.name.as_str()) {
             continue;
         }
         // Prefer the agent directory skillmod already projects into.
