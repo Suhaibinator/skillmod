@@ -199,6 +199,18 @@ pub fn make_writable(root: &Path) {
     walk(root);
 }
 
+/// A `file://` URL for an absolute local path: `file:///tmp/x` on Unix,
+/// `file:///C:/x` on Windows (a drive letter right after `//` would be
+/// read as a host).
+pub fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
 /// Creates a directory symlink (Unix) or a directory junction (Windows,
 /// via `mklink /J`, which needs no special privilege).
 pub fn dir_link(link: &Path, target: &Path) {
@@ -206,10 +218,13 @@ pub fn dir_link(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
     #[cfg(windows)]
     {
+        // cmd reads a `/` inside a path as the start of an option.
+        let link: PathBuf = link.components().collect();
+        let target: PathBuf = target.components().collect();
         let status = Command::new("cmd")
             .args(["/D", "/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(&link)
+            .arg(&target)
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap();

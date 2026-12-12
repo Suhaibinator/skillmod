@@ -911,13 +911,35 @@ fn linked_worktrees_keep_each_others_exclude_entries() {
     assert_eq!(untracked(&fx.repo.path), "");
     assert_eq!(untracked(&wt), "", "the main worktree's sync un-ignored wt");
     // A removed worktree's block is dropped on the next write.
-    git_in(
-        &fx.repo.path,
-        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    let removed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&fx.repo.path)
+        .args(["worktree", "remove", "--force"])
+        .arg(&wt)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", fx.repo.join(".no-global-gitconfig"))
+        .output()
+        .unwrap();
+    let git_said = format!(
+        "status {:?}\nstdout: {}\nstderr: {}",
+        removed.status,
+        String::from_utf8_lossy(&removed.stdout),
+        String::from_utf8_lossy(&removed.stderr)
     );
+    // Removing the worktree must never reach through a skill link into
+    // the snapshot it points at.
+    assert!(beta.join("SKILL.md").is_file(), "{git_said}");
     fx.linker.refresh_git_exclude(&fx.repo.path).unwrap();
     let text = fs::read_to_string(fx.repo.join(".git/info/exclude")).unwrap();
-    assert!(!text.contains("beta"), "{text}");
+    let left = if wt.exists() {
+        format!("{:?}", support::tree(&wt))
+    } else {
+        "gone".to_owned()
+    };
+    assert!(
+        !text.contains("beta"),
+        "{text}\nworktree after removal: {left}\ngit: {git_said}"
+    );
 }
 
 #[test]

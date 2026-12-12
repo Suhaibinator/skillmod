@@ -834,7 +834,7 @@ fn file_url_sources_work() {
     repo.write("README.md", "x\n");
     repo.commit("initial", "2025-01-01T00:00:00Z");
     repo.tag("v1.0.0");
-    let url = GitUrl::parse(&format!("file://{}", repo.dir.display())).unwrap();
+    let url = GitUrl::parse(&support::file_url(&repo.dir)).unwrap();
     let git = source(url, &temp.path().join("vcs"), false, Limits::default());
     let versions = git.list_versions(&none()).unwrap();
     assert_eq!(versions[0].version, Version::parse("v1.0.0").unwrap());
