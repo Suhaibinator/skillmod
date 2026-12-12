@@ -377,7 +377,17 @@ pub fn write_block(git_program: &Path, repo_root: &Path, entries: &[String]) -> 
         })
         .collect();
     // A labeled block whose root is gone (a removed worktree) is dropped.
-    let stale = |label: &str| !Path::new(label).is_dir();
+    // The directory alone is not enough: on Windows `git worktree remove`
+    // succeeds but leaves the skill junctions (and their parents) behind.
+    let worktrees = worktree_roots(git_program, repo_root);
+    let stale = |label: &str| {
+        !Path::new(label).is_dir()
+            || worktrees.as_ref().is_some_and(|roots| {
+                !roots
+                    .iter()
+                    .any(|root| label == root || label.starts_with(&format!("{root}/")))
+            })
+    };
     let updated = render_labeled(&existing, placement.label.as_deref(), &entries, &stale);
     if updated == existing {
         return Ok(false);
@@ -385,6 +395,33 @@ pub fn write_block(git_program: &Path, repo_root: &Path, entries: &[String]) -> 
     let mode = file_mode(&path);
     fsutil::write_atomic(&path, updated.as_bytes(), mode)?;
     Ok(true)
+}
+
+/// The work-tree roots Git knows for `repo_root`'s repository, in the
+/// same form as block labels. `None` if Git cannot list them.
+fn worktree_roots(git_program: &Path, repo_root: &Path) -> Option<Vec<String>> {
+    let output = Command::new(git_program)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let roots = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("worktree "))
+        .map(|root| {
+            fsutil::canonicalize_lenient(Path::new(root))
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(['\n', '\r'], "?")
+        })
+        .collect();
+    Some(roots)
 }
 
 /// The permission bits of an existing file (0o644 for a new one).

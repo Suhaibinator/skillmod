@@ -929,6 +929,9 @@ fn linked_worktrees_keep_each_others_exclude_entries() {
     // Removing the worktree must never reach through a skill link into
     // the snapshot it points at.
     assert!(beta.join("SKILL.md").is_file(), "{git_said}");
+    // Git for Windows leaves the skill junctions and their parents behind;
+    // the block must still be dropped once Git no longer lists the worktree.
+    fs::create_dir_all(wt.join(".claude/skills/beta")).unwrap();
     fx.linker.refresh_git_exclude(&fx.repo.path).unwrap();
     let text = fs::read_to_string(fx.repo.join(".git/info/exclude")).unwrap();
     let left = if wt.exists() {
