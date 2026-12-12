@@ -667,6 +667,7 @@ fn hooks_install_and_remove_keep_a_symlinked_hook_a_symlink() {
 }
 
 /// skillmod's block as `hooks install` writes it into a new hook.
+#[cfg(unix)]
 fn hook_block_text(ws: &Workspace) -> String {
     let dir = ws.hooks_status().unwrap().dir;
     let scratch = dir.join("post-merge");
