@@ -730,6 +730,7 @@ pub fn hooks(report: &HooksReport) {
             HookChange::Created => "created",
             HookChange::Appended => "added skillmod to the existing hook",
             HookChange::Unchanged => "unchanged",
+            HookChange::MadeExecutable => "made executable",
             HookChange::BlockRemoved => "removed skillmod, kept the rest",
             HookChange::Deleted => "deleted",
         };

@@ -190,9 +190,12 @@ mod tests {
 
     #[test]
     fn clean() {
+        // A rooted path without a drive is relative on Windows.
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let root = Path::new(root);
         assert_eq!(
-            clean_absolute(Path::new("/a/./b/../c")),
-            PathBuf::from("/a/c")
+            clean_absolute(&root.join("a/./b/../c")),
+            root.join("a").join("c")
         );
     }
 

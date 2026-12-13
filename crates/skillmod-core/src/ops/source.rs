@@ -107,6 +107,7 @@ impl Workspace {
         crate::scope::require_layer(self, request.layer)?;
         let keys = self.mutation_key([request.layer]);
         let _guards: Vec<_> = keys.iter().map(|k| self.skillmod().lock_key(k)).collect();
+        let _lease = self.cache_lease(task)?;
         let scope = self.scope_of(request.layer)?;
         let loaded = scope
             .layer(request.layer)

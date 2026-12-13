@@ -51,10 +51,14 @@ struct Locks {
 pub(crate) struct KeyGuard<'a> {
     locks: &'a Locks,
     key: PathBuf,
+    /// The OS lock that extends the exclusion to other processes (the app
+    /// and the CLI, two terminals), released when the file closes.
+    file: Option<std::fs::File>,
 }
 
 impl Drop for KeyGuard<'_> {
     fn drop(&mut self) {
+        drop(self.file.take());
         let mut held = self
             .locks
             .held
@@ -218,7 +222,13 @@ impl Skillmod {
         self.inner.store.git_program()
     }
 
-    /// Serializes mutations of one key within the process.
+    /// Serializes mutations of one key: within the process, and across
+    /// processes sharing the state directory through an OS file lock on
+    /// `<state>/locks/<digest of key>.lock`. Without that, two processes
+    /// syncing one repository both read the ownership record before either
+    /// writes it, and one mistakes the other's new links for unmanaged
+    /// content. The file lock is best effort: when the lock file can't be
+    /// created, only the in-process exclusion applies.
     pub(crate) fn lock_key(&self, key: &Path) -> KeyGuard<'_> {
         let locks = &self.inner.locks;
         let mut held = locks
@@ -232,10 +242,30 @@ impl Skillmod {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         held.insert(key.to_path_buf());
+        drop(held);
+        // Taken after the in-process key, so threads of this process never
+        // contend for the file lock among themselves.
+        let file = self.lock_file(key);
         KeyGuard {
             locks,
             key: key.to_path_buf(),
+            file,
         }
+    }
+
+    fn lock_file(&self, key: &Path) -> Option<std::fs::File> {
+        let dir = self.inner.dirs.state.join("locks");
+        std::fs::create_dir_all(&dir).ok()?;
+        let digest = util::sha256_hex(key.to_string_lossy().as_bytes());
+        let path = dir.join(format!("{}.lock", &digest[..32]));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
     }
 
     /// Settings, initializing `settings.toml` on first use (see

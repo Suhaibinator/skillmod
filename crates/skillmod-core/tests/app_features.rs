@@ -38,6 +38,25 @@ fn v(s: &str) -> Version {
     Version::parse(s).unwrap()
 }
 
+/// Where tests clone the fork. The backslash (a separator on Windows, a
+/// plain character on Unix) makes skill.mod escape the path on every
+/// platform, as it always must on Windows.
+const FORK: &str = r"forks\Upstream";
+
+/// `path` as skill.mod writes a source: a double-quoted string with `\`
+/// and `"` escaped.
+fn quoted(path: &Path) -> String {
+    let mut out = String::from('"');
+    for c in path.to_string_lossy().chars() {
+        if c == '\\' || c == '"' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
@@ -97,8 +116,8 @@ fn change_url_proves_the_content_rebinds_the_cache_and_syncs() {
     let fx = Fixture::new();
     let ws = fx.init();
     fx.get(&ws, Layer::Repository, &["skills/review"]);
-    git(&fx.root, &["clone", "-q", "tools", "fork"]);
-    let fork = fx.root.join("fork");
+    git(&fx.root, &["clone", "-q", "tools", FORK]);
+    let fork = fx.root.join(FORK);
     let mod_path = fx.consumer.join("skill.mod");
     let sum_path = fx.consumer.join("skill.sum");
     let sum_before = read(&sum_path);
@@ -109,14 +128,8 @@ fn change_url_proves_the_content_rebinds_the_cache_and_syncs() {
     assert_eq!(outcome.version.version, v("v1.0.0"));
     assert!(outcome.still_on_old_url.is_empty());
     let manifest = read(&mod_path);
-    assert!(
-        manifest.contains(&fork.to_string_lossy().into_owned()),
-        "{manifest}"
-    );
-    assert!(
-        !manifest.contains(&fx.source.to_string_lossy().into_owned()),
-        "{manifest}"
-    );
+    assert!(manifest.contains(&quoted(&fork)), "{manifest}");
+    assert!(!manifest.contains(&quoted(&fx.source)), "{manifest}");
     assert_eq!(
         read(&sum_path),
         sum_before,
@@ -138,7 +151,7 @@ fn change_url_proves_the_content_rebinds_the_cache_and_syncs() {
     // Undo puts the old URL back; the next sync proves the old URL still
     // serves the same tree and moves the cached copy back.
     ws.undo(&outcome.edits, &Task::new()).unwrap();
-    assert!(read(&mod_path).contains(&fx.source.to_string_lossy().into_owned()));
+    assert!(read(&mod_path).contains(&quoted(&fx.source)));
     let synced = ws.sync(SyncRequest::default(), &Task::new()).unwrap();
     assert!(synced.is_success(), "{synced:?}");
     let repo = &synced.repository.unwrap().unwrap().repos[0];
@@ -208,8 +221,8 @@ fn get_with_a_new_url_and_the_same_version_changes_the_url() {
     let fx = Fixture::new();
     let ws = fx.init();
     fx.get(&ws, Layer::Repository, &["skills/review"]);
-    git(&fx.root, &["clone", "-q", "tools", "fork"]);
-    let fork = fx.root.join("fork");
+    git(&fx.root, &["clone", "-q", "tools", FORK]);
+    let fork = fx.root.join(FORK);
     let outcome = ws
         .get(
             GetRequest {
@@ -230,7 +243,7 @@ fn get_with_a_new_url_and_the_same_version_changes_the_url() {
         "{:?}",
         outcome.change
     );
-    assert!(read(&fx.consumer.join("skill.mod")).contains(&fork.to_string_lossy().into_owned()));
+    assert!(read(&fx.consumer.join("skill.mod")).contains(&quoted(&fork)));
 }
 
 // ---------------------------------------------------------------------------
@@ -590,6 +603,130 @@ fn hooks_status_follows_install_remove_and_foreign_hooks() {
         ws.hooks_status().unwrap().state,
         HooksState::PartlyInstalled
     );
+}
+
+#[test]
+fn hooks_install_refuses_a_hook_that_is_not_a_shell_script() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    let dir = ws.hooks_status().unwrap().dir;
+    let python = "#!/usr/bin/env python3\nprint(\"my hook\")\n";
+    write(&dir.join("post-merge"), python);
+
+    let err = ws.hooks(HooksAction::Install).unwrap_err();
+    assert!(matches!(err, CoreError::InvalidRequest(_)), "{err}");
+    assert!(err.to_string().contains("python3"), "{err}");
+    // Nothing changed: not the Python hook, and not post-checkout either.
+    assert_eq!(read(&dir.join("post-merge")), python);
+    assert!(!dir.join("post-checkout").exists());
+
+    // Shell hooks (with or without a shebang, through env) are fine.
+    for text in [
+        "#!/usr/bin/env bash\necho mine\n",
+        "#! /bin/zsh -e\necho mine\n",
+        "echo mine\n",
+    ] {
+        write(&dir.join("post-merge"), text);
+        ws.hooks(HooksAction::Install).unwrap();
+        assert!(read(&dir.join("post-merge")).contains("skillmod sync"));
+        ws.hooks(HooksAction::Remove).unwrap();
+        assert_eq!(read(&dir.join("post-merge")), text);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_install_and_remove_keep_a_symlinked_hook_a_symlink() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    let dir = ws.hooks_status().unwrap().dir;
+    let block = hook_block_text(&ws);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = fx.consumer.join("scripts/pc.sh");
+    let mine = "#!/bin/sh\necho tracked\n";
+    write(&script, mine);
+    std::os::unix::fs::symlink(&script, dir.join("post-checkout")).unwrap();
+
+    // Install would have to edit a file outside the hooks directory (here a
+    // tracked script teammates share): it refuses and changes nothing.
+    let err = ws.hooks(HooksAction::Install).unwrap_err();
+    assert!(matches!(err, CoreError::InvalidRequest(_)), "{err}");
+    let link = std::fs::symlink_metadata(dir.join("post-checkout")).unwrap();
+    assert!(link.file_type().is_symlink());
+    assert_eq!(read(&script), mine);
+    assert!(!dir.join("post-merge").exists());
+
+    // A block someone put in the linked script by hand is removed in place,
+    // through the link.
+    let with_block = format!("{mine}{block}");
+    write(&script, &with_block);
+    ws.hooks(HooksAction::Remove).unwrap();
+    let link = std::fs::symlink_metadata(dir.join("post-checkout")).unwrap();
+    assert!(link.file_type().is_symlink());
+    assert_eq!(read(&script), mine);
+}
+
+/// skillmod's block as `hooks install` writes it into a new hook.
+#[cfg(unix)]
+fn hook_block_text(ws: &Workspace) -> String {
+    let dir = ws.hooks_status().unwrap().dir;
+    let scratch = dir.join("post-merge");
+    assert!(!scratch.exists());
+    ws.hooks(HooksAction::Install).unwrap();
+    let text = read(&scratch);
+    ws.hooks(HooksAction::Remove).unwrap();
+    assert!(!scratch.exists());
+    text.strip_prefix("#!/bin/sh\n").unwrap().to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_install_makes_a_hook_with_the_block_executable_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let ws = fx.init();
+    ws.hooks(HooksAction::Install).unwrap();
+    let dir = ws.hooks_status().unwrap().dir;
+    let merge = dir.join("post-merge");
+    std::fs::set_permissions(&merge, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        ws.hooks_status().unwrap().state,
+        HooksState::PartlyInstalled
+    );
+
+    ws.hooks(HooksAction::Install).unwrap();
+    assert_eq!(ws.hooks_status().unwrap().state, HooksState::Installed);
+}
+
+#[test]
+fn hooks_install_puts_the_block_before_a_final_exec() {
+    let fx = Fixture::new();
+    let ws = fx.init();
+    let dir = ws.hooks_status().unwrap().dir;
+    let lfs = "#!/bin/sh\nexec 2>&1\nexec git lfs post-merge \"$@\"\n";
+    let exits = "#!/bin/sh\necho mine\nexit 0";
+    write(&dir.join("post-merge"), lfs);
+    write(&dir.join("post-checkout"), exits);
+
+    ws.hooks(HooksAction::Install).unwrap();
+    let merge = read(&dir.join("post-merge"));
+    let block = merge.find("skillmod sync").unwrap();
+    assert!(
+        block < merge.find("exec git lfs").unwrap(),
+        "the block must run before exec replaces the shell:\n{merge}"
+    );
+    assert!(merge.find("exec 2>&1").unwrap() < block, "{merge}");
+    let checkout = read(&dir.join("post-checkout"));
+    assert!(
+        checkout.find("skillmod sync").unwrap() < checkout.find("exit 0").unwrap(),
+        "{checkout}"
+    );
+    assert_eq!(ws.hooks_status().unwrap().state, HooksState::Installed);
+
+    // Removing restores both hooks byte for byte.
+    ws.hooks(HooksAction::Remove).unwrap();
+    assert_eq!(read(&dir.join("post-merge")), lfs);
+    assert_eq!(read(&dir.join("post-checkout")), exits);
 }
 
 // ---------------------------------------------------------------------------

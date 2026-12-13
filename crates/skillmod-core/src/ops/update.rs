@@ -98,6 +98,7 @@ impl Workspace {
         }
         let keys = self.mutation_key(layers.iter().copied());
         let _guards: Vec<_> = keys.iter().map(|k| self.skillmod().lock_key(k)).collect();
+        let _lease = self.cache_lease(task)?;
 
         let mut scopes: Vec<Scope> = Vec::new();
         if layers.iter().any(|l| l.is_repository_scoped()) {

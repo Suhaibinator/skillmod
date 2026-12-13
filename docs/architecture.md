@@ -144,7 +144,11 @@ from the merged manifests, and the ownership records. It reads the
 directories the agent reads, attributes owned links to their layer, applies
 the agent's `ClashRule`, and returns `EffectiveView` (entries with origin,
 location, status, `Loaded`, `TokenEstimate`; totals; unknown sources;
-caveats for unknown agent facts; pending managed skills). Core wraps it in
+caveats for unknown agent facts, unreadable directories and reserved
+names; pending managed skills). Agents that walk parent directories are
+read up to the Git work-tree root (the nearest `.git` directory or file),
+even above a nested `skill.mod` root. An unreadable `SKILL.md` is an invalid
+entry (`SpecViolation::Unreadable`), never a failed view. Core wraps it in
 `RepoView` with per-entry `EntryAction`s; the first action of a non-active
 entry is the suggested fix.
 
@@ -404,10 +408,20 @@ an open question for the spec owner.
 - `tidy` on the committed layer keeps a declaration that only a local
   mapping uses, because both belong to the same view.
 - Hooks: skillmod adds or removes only its own marked block in an existing
-  hook script; it never replaces a foreign hook.
+  hook script; it never replaces a foreign hook. The block goes at the end,
+  or just before a final `exec cmd ...`/`exit` line that would keep it from
+  running. Install refuses (`InvalidRequest`, both hooks untouched) a hook
+  whose shebang names something other than a POSIX shell (Python, Node,
+  ...; no shebang counts as `sh`) and a hook that is a symbolic link without
+  the block; remove edits a linked hook's target and keeps the link.
+  Installing over a hook that has the block but lost its executable bit
+  restores the bit (`HookChange::MadeExecutable`).
 - Adopting an unmanaged skill never deletes it; with `move_aside` the copy is
   moved to `<state>/backups/<workspace>/<timestamp>/<name>` (outside every
-  directory an agent reads) so the managed link can take its place.
+  directory an agent reads) so the managed link can take its place. Across
+  volumes the folder is copied next to the backup path and the original
+  removed only after the copy is complete; if the move fails, the manifest
+  and sum edits are undone before the error is returned.
 - macOS directories: cache `~/Library/Caches/skillmod`, config
   `~/Library/Application Support/skillmod`, state
   `~/Library/Application Support/skillmod/state`.
@@ -434,7 +448,24 @@ an open question for the spec owner.
 - `cache gc` treats as reachable: every owned link target, every root in
   ownership records, `*.reach.json` records, watched repositories, and the
   user manifest. Roots that no longer exist are skipped. Any unreadable
-  record blocks `--delete` with `UnsafeCacheDeletion`.
+  record blocks `--delete` with `UnsafeCacheDeletion`. Operations that
+  ensure snapshots and then write manifests, links or the reachability
+  record (`sync`/`download`, `get`, `map`, `update`, `trust`, `change_url`)
+  hold a shared cache lease until that record is written, so a
+  concurrent `--delete` (exclusive lease) never removes what they just
+  ensured. Acquiring the exclusive lease also removes `.install-*` staging
+  directories left by killed installs.
+- Snapshots are the committed bytes: before `git archive`, every mirror gets
+  `info/attributes` = `* -export-subst -export-ignore -filter -text -eol
+  -ident -working-tree-encoding`, which overrides the repository's
+  `.gitattributes` and the user's `core.attributesFile` (no LFS or other
+  filter drivers, no ref-dependent `export-subst`, no `export-ignore`).
+- Mirrors: stale `*.lock` files left in a mirror by a killed Git are removed
+  under the mirror lock before each fetch (automatic maintenance runs in the
+  foreground, under that lock). Clone staging directories are named
+  `.<mirror>-clone-*`, and the next clone of that source removes leftovers.
+  Waiting for the mirror lock or a cache lease stops when the task is
+  cancelled.
 - The hook block runs `skillmod sync` only when `skillmod` is on `PATH`, and
   never fails the Git operation (`|| echo ... >&2`).
 - A repository that fails during an isolated sync keeps its links from the
@@ -461,14 +492,24 @@ API additions beyond the original sketch, all additive:
 
 Internals the app can rely on:
 
-- Mutations on one workspace are serialized by a per-root in-process lock
-  (plus a `user` key for the user layer and a `watched` key for the watched
-  list); a mutation touching both takes the root key first. Across
-  processes, revision preconditions detect concurrent edits.
+- Mutations on one workspace are serialized by a per-root lock (plus a
+  `user` key for the user layer and a `watched` key for the watched list); a
+  mutation touching both takes the root key first. Each key is an
+  in-process lock plus, best effort, an OS file lock on
+  `<state>/locks/<sha256(key)[..32]>.lock`, so the CLI and the app (or two
+  terminals) syncing one repository do not race on its ownership record.
+  Revision preconditions still detect edits made by anything else.
 - A multi-file edit (manifest plus sums) is written file by file with
   revision checks; on any failure the files already written are restored
   and the error is returned. Edits to `skill.local.mod` refresh the
   `.git/info/exclude` block immediately.
+- `.git/info/exclude` patterns are anchored at the Git work-tree root and
+  the file is shared by linked worktrees. A skillmod root at the top of the
+  main worktree uses the plain `# BEGIN skillmod` block; a root below the
+  work-tree root or in a linked worktree gets its own block labeled with its
+  absolute path (`# BEGIN skillmod /abs/root`), whose entries carry the
+  root's prefix. Other roots' labeled blocks are kept; one whose root no
+  longer exists is dropped on the next write.
 - Reachability records keep the Go format:
   `<state>/projects/<sha256(root)>.reach.json` =
   `{"version":1,"repo_root":"...","links":{}}`. Sync status lives at
@@ -502,7 +543,8 @@ CLI:
 All additive unless marked **changed**. Each item names what it is for.
 The app uses `change_url`, `teammate_preview`, `untrusted_sources`/`trust`,
 `hooks_status`, `isolate_sources` (every sync), `frozen_committed` (every
-sync except the one right after an edit to the team's declarations),
+sync; an edit to the team's declarations records its own checksum when it
+writes `skill.mod`),
 `DiffRequest::from_git`, and `ErrorReport::git`. It does **not** use
 `version_catalog` or `resolve_commit` yet: its version picker still lists
 versions with `Workspace::versions`, so it has no "Other tags" section and
